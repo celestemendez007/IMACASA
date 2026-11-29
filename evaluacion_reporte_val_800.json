@@ -1,0 +1,120 @@
+{
+  "weights": "C:\\Users\\celes\\OneDrive\\Documentos\\IA\\IMACASA\\runs\\segment\\pc12_inyeccion_yolov8s_seg_800\\weights\\best.pt",
+  "data_yaml": "C:\\Users\\celes\\OneDrive\\Documentos\\IA\\IMACASA\\dataset_yolo\\data.yaml",
+  "split": "val",
+  "imgsz": 800,
+  "conf": 0.25,
+  "min_mask_area_px": 150,
+  "metrics_ultralytics": {
+    "box": {
+      "precision": 0.8842,
+      "recall": 0.6052,
+      "mAP50": 0.6725,
+      "mAP50_95": 0.3714
+    },
+    "mask": {
+      "precision": 0.8589,
+      "recall": 0.5875,
+      "mAP50": 0.6472,
+      "mAP50_95": 0.365
+    }
+  },
+  "latency_ms": {
+    "mean": 35.22,
+    "p50": 36.43,
+    "p95": 47.3
+  },
+  "anti_bias_image_level": {
+    "ok_total": 49,
+    "ok_false_positives": 2,
+    "fpr_ok": 0.0408,
+    "fpr_ok_pct": 4.08,
+    "defecto_total": 39,
+    "defecto_false_negatives": 8,
+    "fnr_defecto_pct": 20.51,
+    "clase_confundida": 0
+  },
+  "errores_visuales_dir": "C:\\Users\\celes\\OneDrive\\Documentos\\IA\\IMACASA\\errores_visuales_800_val",
+  "errores_detalle": [
+    {
+      "imagen": "IMG_2220_jpg.rf.f84d75a8e55af0825da47d9da6afd512.jpg",
+      "tipo_error": "falso_negativo_defecto",
+      "gt": [
+        "abolladura_mal_inyectado"
+      ],
+      "pred": []
+    },
+    {
+      "imagen": "IMG_2230_jpg.rf.6236d6ee14150035938859a56d46d4df.jpg",
+      "tipo_error": "falso_negativo_defecto",
+      "gt": [
+        "abolladura_mal_inyectado"
+      ],
+      "pred": []
+    },
+    {
+      "imagen": "IMG_2235_jpg.rf.9db58cd244c55db7504a48231d053a13.jpg",
+      "tipo_error": "falso_negativo_defecto",
+      "gt": [
+        "abolladura_mal_inyectado"
+      ],
+      "pred": []
+    },
+    {
+      "imagen": "IMG_2243_jpg.rf.327978ba2d1aa646fa6b936762a12637.jpg",
+      "tipo_error": "falso_negativo_defecto",
+      "gt": [
+        "abolladura_mal_inyectado"
+      ],
+      "pred": []
+    },
+    {
+      "imagen": "IMG_2264_jpg.rf.5e5f0b8f5ea740853e0cd76b7a2dc298.jpg",
+      "tipo_error": "falso_negativo_defecto",
+      "gt": [
+        "abolladura_mal_inyectado"
+      ],
+      "pred": []
+    },
+    {
+      "imagen": "IMG_2680_jpeg.rf.074331400ebad83adae939c0b00dfd8a.jpg",
+      "tipo_error": "falso_negativo_defecto",
+      "gt": [
+        "abolladura_mal_inyectado"
+      ],
+      "pred": []
+    },
+    {
+      "imagen": "IMG_2687_jpeg.rf.54e21c8e77dc1811897677adc93510d4.jpg",
+      "tipo_error": "falso_negativo_defecto",
+      "gt": [
+        "abolladura_mal_inyectado"
+      ],
+      "pred": []
+    },
+    {
+      "imagen": "IMG_2822.jpeg",
+      "tipo_error": "falso_positivo_ok",
+      "gt": [],
+      "pred": [
+        "abolladura_mal_inyectado"
+      ]
+    },
+    {
+      "imagen": "IMG_5266_jpg.rf.567901603f7074a396fda7659689950a.jpg",
+      "tipo_error": "falso_negativo_defecto",
+      "gt": [
+        "desfase"
+      ],
+      "pred": []
+    },
+    {
+      "imagen": "IMG_5369.jpg",
+      "tipo_error": "falso_positivo_ok",
+      "gt": [],
+      "pred": [
+        "abolladura_mal_inyectado"
+      ]
+    }
+  ]
+}

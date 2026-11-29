@@ -1,0 +1,12 @@
+# Dependencias para inferencia ONNX / PT y servicio FastAPI (VisIA - PC12 Inyectado)
+ultralytics>=8.3.0
+onnxruntime>=1.19.0
+opencv-python>=4.10.0
+numpy>=1.26.0
+pillow>=10.0.0
+pillow-heif>=0.18.0
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9
+pydantic>=2.7.0
+PyYAML>=6.0.0
