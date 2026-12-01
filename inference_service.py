@@ -31,10 +31,15 @@ import time
 from typing import Literal
 
 import cv2
-from fastapi import APIRouter, FastAPI, File, HTTPException, UploadFile
+from fastapi import (
+    APIRouter, FastAPI, File, HTTPException, UploadFile,
+    Depends, status
+)
 import numpy as np
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+import secrets
 
 try:
     import pillow_heif
@@ -370,20 +375,61 @@ def create_inspection_router(
     return router
 
 
+security = HTTPBasic()
+def verificar_credenciales(
+    credentials: HTTPBasicCredentials = Depends(security)
+):
+    usuario_correcto = os.environ.get("PC12_USER", "")
+    password_correcto = os.environ.get("PC12_PASSWORD", "")
+
+    valid_user = secrets.compare_digest(
+        credentials.username,
+        usuario_correcto
+    )
+
+    valid_password = secrets.compare_digest(
+        credentials.password,
+        password_correcto
+    )
+
+    if not (valid_user and valid_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Credenciales inválidas",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+
+    return credentials.username
+
+
 def create_app() -> FastAPI:
-    """App FastAPI lista para levantar con `uvicorn inference_service:app`."""
-    application = FastAPI(title="VisIA - Estación PC12 Inyectado (YOLOv8s-seg 800)")
+    """App FastAPI lista para levantar con uvicorn inference_service:app."""
+
+    application = FastAPI(
+        title="VisIA - Estación PC12 Inyectado (YOLOv8s-seg 800)"
+    )
+
     model_env = os.environ.get("PC12_MODEL_PATH", DEFAULT_MODEL_PATH).strip()
     imgsz = int(os.environ.get("PC12_IMGSZ", str(DEFAULT_IMGSZ)))
     device = os.environ.get("PC12_DEVICE", "").strip()
 
     resolved = _resolve_model_path(model_env)
     svc = None
+
     if resolved.is_file():
         svc = PC12InspectionService(
-            InferenceConfig(model_path=str(resolved), imgsz=imgsz, device=device)
+            InferenceConfig(
+                model_path=str(resolved),
+                imgsz=imgsz,
+                device=device
+            )
         )
-    application.include_router(create_inspection_router(svc))
+
+    application.include_router(
+        create_inspection_router(svc),
+        dependencies=[Depends(verificar_credenciales)]
+    )
+
     return application
 
 
