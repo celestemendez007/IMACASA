@@ -379,8 +379,8 @@ security = HTTPBasic()
 def verificar_credenciales(
     credentials: HTTPBasicCredentials = Depends(security)
 ):
-    usuario_correcto = os.environ.get("PC12_USER", "")
-    password_correcto = os.environ.get("PC12_PASSWORD", "")
+    usuario_correcto = os.environ.get("Camisas2026", "")
+    password_correcto = os.environ.get("123456", "")
 
     valid_user = secrets.compare_digest(
         credentials.username,
