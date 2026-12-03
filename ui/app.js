@@ -178,8 +178,8 @@ async function copyText(text) {
   catch { toast('No se pudo copiar automáticamente'); }
 }
 
-function openModal(html, { narrow = false } = {}) {
-  $('modal-root').innerHTML = `<div class="modal-bg" id="modal-bg"><div class="card modal ${narrow ? 'narrow' : ''}" role="dialog" aria-modal="true">${html}</div></div>`;
+function openModal(html, { narrow = false, wide = false } = {}) {
+  $('modal-root').innerHTML = `<div class="modal-bg" id="modal-bg"><div class="card modal ${narrow ? 'narrow' : ''} ${wide ? 'dash-modal' : ''}" role="dialog" aria-modal="true">${html}</div></div>`;
   $('modal-bg').addEventListener('click', (e) => { if (e.target.id === 'modal-bg' || e.target.closest('[data-close]')) closeModal(); });
 }
 function closeModal() { $('modal-root').innerHTML = ''; }
@@ -990,41 +990,28 @@ $('stations-refresh')?.addEventListener('click', async () => {
   toast(S.demo ? 'Métricas en modo demo actualizadas' : 'Métricas de PC12 actualizadas desde SQLite');
 });
 
-function stationLiveMetricsHTML(stationCode) {
+function computeStationMetrics(stationCode) {
   const rows = S.history.filter((e) => (e.station || 'PC12') === stationCode);
   const total = rows.length;
-  if (!total) {
-    return `<div class="st-live">
-      <div class="st-live-head"><span>Métricas operativas en vivo (SQLite)</span><span class="pill neutral">Sin datos</span></div>
-      <p class="muted" style="margin:0;font-size:12.5px">Ejecuta inspecciones en <b>Inspeccionar</b> o por <code>curl</code> para ver FPY, defecto dominante, automatización, severidad y desacuerdo QA.</p>
-    </div>`;
-  }
-
-  // 1. FPY (First Pass Yield = % OK tras revisión QA si existe)
   const okCount = rows.filter((e) => finalStatus(e) === 'OK').length;
+  const revCount = rows.filter((e) => finalStatus(e) === 'POR_REVISAR').length;
   const badRows = rows.filter((e) => finalStatus(e) === 'DEFECTO');
-  const fpy = okCount / total;
-  const fpyCls = fpy >= 0.85 ? 'ok' : fpy >= 0.6 ? 'rev' : 'bad';
+  const badCount = badRows.length;
+  const fpy = total ? okCount / total : null;
 
-  // 2. Tasa de automatización (% resuelto por la IA sin ir a Por revisar)
-  const reviewCount = rows.filter((e) => e.status === 'POR_REVISAR').length;
-  const autoRate = (total - reviewCount) / total;
-  const autoCls = autoRate >= 0.8 ? 'ok' : autoRate >= 0.65 ? 'rev' : 'bad';
+  const modelRevCount = rows.filter((e) => e.status === 'POR_REVISAR').length;
+  const autoRate = total ? (total - modelRevCount) / total : null;
 
-  // 3. Desacuerdo IA vs QA (alerta MLOps > 10%)
   const reviewed = rows.filter((e) => e.qa);
   const disagreed = reviewed.filter((e) => e.qa.status !== e.verdict);
   const disRate = reviewed.length ? disagreed.length / reviewed.length : null;
   const disAlert = disRate !== null && disRate > 0.1;
-  const disCls = disRate === null ? '' : disAlert ? 'bad' : 'ok';
 
-  // 4. Severidad media del defecto (área en px y regiones por pieza rechazada)
   const allDets = badRows.flatMap((e) => e.detections || []);
   const areas = allDets.map((d) => d.area ?? d.area_px).filter((a) => typeof a === 'number' && a > 0);
   const avgArea = areas.length ? Math.round(areas.reduce((s, a) => s + a, 0) / areas.length) : null;
-  const regsPerBad = badRows.length ? (allDets.length / badRows.length) : null;
+  const regsPerBad = badCount ? allDets.length / badCount : null;
 
-  // 5. Volumen (hoy / total), confianza media y latencia P95
   const todayStr = dateKey(new Date());
   const todayCount = rows.filter((e) => dateKey(new Date(e.ts)) === todayStr).length;
   const confs = rows.map((e) => e.confidence).filter((c) => typeof c === 'number' && !isNaN(c));
@@ -1032,72 +1019,262 @@ function stationLiveMetricsHTML(stationCode) {
   const msList = rows.map((e) => e.ms).filter((m) => typeof m === 'number' && !isNaN(m)).sort((a, b) => a - b);
   const avgMs = msList.length ? Math.round(msList.reduce((s, m) => s + m, 0) / msList.length) : null;
   const p95Ms = msList.length ? Math.round(msList[Math.min(msList.length - 1, Math.ceil(msList.length * 0.95) - 1)]) : null;
-  const latCls = p95Ms != null ? (p95Ms < 500 ? 'ok' : 'rev') : '';
 
-  // 6. Defecto dominante (Pareto) + acción sugerida en inyectora/molde
   const defCounts = {};
   badRows.forEach((e) => {
     const labels = [...new Set((e.detections || []).map((d) => d.label).filter(Boolean))];
     if (!labels.length && e.primary) labels.push(e.primary);
     labels.forEach((l) => { defCounts[l] = (defCounts[l] || 0) + 1; });
   });
-  const topDef = Object.entries(defCounts).sort((a, b) => b[1] - a[1])[0] || null;
-  let actionHTML;
-  if (topDef) {
-    const [lbl, cnt] = topDef;
-    const info = cls(lbl);
-    const share = badRows.length ? Math.round((cnt / badRows.length) * 100) : 0;
-    actionHTML = `<div class="st-action bad">
-      <b>Defecto dominante: ${esc(info.name)} (${cnt}/${badRows.length} rechazos · ${share}%)</b>
-      <span>Acción sugerida: ${esc(info.action || 'Revisar parámetros de proceso en estación PC12.')}</span>
-    </div>`;
-  } else {
-    actionHTML = `<div class="st-action ok">
-      <b>Sin defectos registrados en ${esc(stationCode)}</b>
-      <span>Operación dentro de tolerancia · ${okCount} pieza${okCount === 1 ? '' : 's'} aprobada${okCount === 1 ? '' : 's'}.</span>
-    </div>`;
+  const defList = Object.entries(defCounts).sort((a, b) => b[1] - a[1]);
+  return {
+    rows, total, okCount, revCount, badCount, fpy, modelRevCount, autoRate,
+    reviewed, disagreed, disRate, disAlert, avgArea, regsPerBad,
+    todayCount, avgConf, avgMs, p95Ms, defList, topDef: defList[0] || null,
+  };
+}
+
+function donutSVG(ok, rev, bad, size = 132, stroke = 16, centerTop = '', centerSub = '') {
+  const total = ok + rev + bad;
+  const r = (size - stroke) / 2;
+  const cx = size / 2, cy = size / 2;
+  const C = 2 * Math.PI * r;
+  let segs = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#eceae4" stroke-width="${stroke}"/>`;
+  if (total > 0) {
+    let offset = 0;
+    const parts = [
+      { v: ok, c: '#1b8a4b', n: 'OK' },
+      { v: rev, c: '#d98a0b', n: 'Por revisar' },
+      { v: bad, c: '#cc362b', n: 'Defecto' },
+    ];
+    parts.forEach((p) => {
+      if (!p.v) return;
+      const len = (p.v / total) * C;
+      segs += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${p.c}" stroke-width="${stroke}"
+        stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}"
+        transform="rotate(-90 ${cx} ${cy})"><title>${p.n}: ${p.v} (${Math.round((p.v / total) * 100)}%)</title></circle>`;
+      offset += len;
+    });
+  }
+  const f1 = Math.round(size * 0.17);
+  const f2 = Math.round(size * 0.095);
+  return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" style="flex:none">
+    ${segs}
+    <text x="${cx}" y="${centerSub ? cy - f2 * 0.2 : cy + f1 * 0.35}" text-anchor="middle" font-size="${f1}" font-weight="700" fill="#1b1d1f" font-family="Inter,system-ui,sans-serif">${esc(centerTop)}</text>
+    ${centerSub ? `<text x="${cx}" y="${cy + f2 * 1.45}" text-anchor="middle" font-size="${f2}" fill="#6c7278" font-family="Inter,system-ui,sans-serif">${esc(centerSub)}</text>` : ''}
+  </svg>`;
+}
+
+function confidenceTrendSVG(rows) {
+  const pts = [...rows].slice(0, 25).reverse();
+  if (!pts.length) return '<p class="muted" style="margin:0;font-size:12.5px">Sin inspecciones aún.</p>';
+  const W = 420, H = 175, padL = 34, padR = 14, padT = 14, padB = 24;
+  const cw = W - padL - padR, ch = H - padT - padB;
+  const xOf = (i) => padL + (pts.length === 1 ? cw / 2 : (i / (pts.length - 1)) * cw);
+  const yOf = (v) => padT + (1 - Math.max(0, Math.min(1, v))) * ch;
+
+  const y35 = yOf(0.35), y12 = yOf(0.12);
+  let grid = [0, 0.5, 1].map((v) => {
+    const y = yOf(v);
+    return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#eceae4" stroke-width="1"/>
+      <text x="${padL - 6}" y="${y + 3.5}" text-anchor="end" font-size="10" fill="#8b9096">${Math.round(v * 100)}%</text>`;
+  }).join('');
+
+  const refs = `
+    <line x1="${padL}" y1="${y35}" x2="${W - padR}" y2="${y35}" stroke="#cc362b" stroke-width="1" stroke-dasharray="4 3" opacity=".7"/>
+    <text x="${W - padR}" y="${y35 - 3}" text-anchor="end" font-size="9.5" fill="#cc362b">Defecto 35%</text>
+    <line x1="${padL}" y1="${y12}" x2="${W - padR}" y2="${y12}" stroke="#d98a0b" stroke-width="1" stroke-dasharray="4 3" opacity=".8"/>
+    <text x="${W - padR}" y="${y12 - 3}" text-anchor="end" font-size="9.5" fill="#b87206">Revisión 12%</text>`;
+
+  const poly = pts.map((e, i) => `${xOf(i).toFixed(1)},${yOf(e.confidence ?? 0).toFixed(1)}`).join(' ');
+  const dots = pts.map((e, i) => {
+    const fs = finalStatus(e);
+    const col = fs === 'OK' ? '#1b8a4b' : fs === 'POR_REVISAR' ? '#d98a0b' : '#cc362b';
+    const x = xOf(i), y = yOf(e.confidence ?? 0);
+    return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4.2" fill="${col}" stroke="#fff" stroke-width="1.5">
+      <title>#${i + 1} · ${esc(e.file)} · ${STATUS[fs].label} · ${pct(e.confidence)} · ${fmtDateTime(e.ts)}</title></circle>`;
+  }).join('');
+
+  const xLabs = `<text x="${padL}" y="${H - 6}" font-size="10" fill="#8b9096">Más antigua</text>
+    <text x="${W - padR}" y="${H - 6}" text-anchor="end" font-size="10" fill="#8b9096">Última (${pts.length})</text>`;
+
+  return `<svg class="svg-chart" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">
+    ${grid}${refs}
+    ${pts.length > 1 ? `<polyline fill="none" stroke="#475569" stroke-width="1.8" points="${poly}" opacity=".75"/>` : ''}
+    ${dots}${xLabs}
+  </svg>`;
+}
+
+function latencyBarsSVG(rows) {
+  const pts = [...rows].filter((e) => typeof e.ms === 'number' && !isNaN(e.ms)).slice(0, 20).reverse();
+  if (!pts.length) return '<p class="muted" style="margin:0;font-size:12.5px">Sin mediciones de latencia.</p>';
+  const W = 420, H = 175, padL = 40, padR = 12, padT = 14, padB = 24;
+  const cw = W - padL - padR, ch = H - padT - padB;
+  const maxVal = Math.max(600, ...pts.map((e) => e.ms)) * 1.1;
+  const yOf = (v) => padT + (1 - v / maxVal) * ch;
+
+  const y500 = yOf(500);
+  const grid = [0, Math.round(maxVal / 2), Math.round(maxVal)].map((v) => {
+    const y = yOf(v);
+    return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#eceae4" stroke-width="1"/>
+      <text x="${padL - 5}" y="${y + 3.5}" text-anchor="end" font-size="10" fill="#8b9096">${v}</text>`;
+  }).join('');
+
+  const gap = 4;
+  const bw = Math.max(6, Math.min(24, (cw - gap * (pts.length - 1)) / pts.length));
+  const totalW = bw * pts.length + gap * (pts.length - 1);
+  const startX = padL + Math.max(0, (cw - totalW) / 2);
+
+  const bars = pts.map((e, i) => {
+    const x = startX + i * (bw + gap);
+    const y = yOf(e.ms);
+    const h = Math.max(2, padT + ch - y);
+    const col = e.ms < 500 ? '#1b8a4b' : '#d98a0b';
+    return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${col}" opacity=".88">
+      <title>${esc(e.file)} · ${Math.round(e.ms)} ms · ${fmtDateTime(e.ts)}</title></rect>`;
+  }).join('');
+
+  const ref500 = `<line x1="${padL}" y1="${y500}" x2="${W - padR}" y2="${y500}" stroke="#cc362b" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="${W - padR}" y="${y500 - 3}" text-anchor="end" font-size="9.5" fill="#cc362b">Meta 500 ms</text>`;
+
+  const xLabs = `<text x="${padL}" y="${H - 6}" font-size="10" fill="#8b9096">ms · últimas ${pts.length} inspecciones</text>
+    <text x="${W - padR}" y="${H - 6}" text-anchor="end" font-size="10" fill="#8b9096">Verde &lt;500 · Ámbar ≥500</text>`;
+
+  return `<svg class="svg-chart" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">
+    ${grid}${bars}${ref500}${xLabs}
+  </svg>`;
+}
+
+function stationLiveMetricsHTML(stationCode) {
+  const m = computeStationMetrics(stationCode);
+  if (!m.total) {
+    return `<button type="button" class="st-live" data-open-dash="${esc(stationCode)}">
+      <div class="st-live-head"><span>Tablero en vivo (${S.demo ? 'demo' : 'SQLite'})</span><span class="pill neutral">Sin datos</span></div>
+      <p class="muted" style="margin:0;font-size:12.5px">Ejecuta inspecciones en <b>Inspeccionar</b> o por <code>curl</code> para ver las gráficas de PC12.</p>
+      <div class="st-cta"><span>Abrir gráficas de la estación</span><span>Ver →</span></div>
+    </button>`;
   }
 
-  return `<div class="st-live">
+  const fpyCls = m.fpy >= 0.85 ? 'ok' : m.fpy >= 0.6 ? 'rev' : 'bad';
+  const topName = m.topDef ? cls(m.topDef[0]).name : 'Ninguno';
+  return `<button type="button" class="st-live" data-open-dash="${esc(stationCode)}" title="Clic para abrir el tablero con gráficas en vivo">
     <div class="st-live-head">
-      <span>KPIs de planta en vivo (${S.demo ? 'demo' : 'SQLite'})</span>
-      <span class="pill ${disAlert ? 'bad' : 'ok'}">${disAlert ? 'Alerta MLOps >10%' : `${todayCount} hoy · ${total} total`}</span>
+      <span>KPIs en vivo (${S.demo ? 'demo' : 'SQLite'})</span>
+      <span class="pill ${m.disAlert ? 'bad' : 'ok'}">${m.disAlert ? 'Alerta MLOps >10%' : `${m.todayCount} hoy · ${m.total} total`}</span>
     </div>
-    <div class="st-kpis">
-      <div class="st-kpi ${fpyCls}">
-        <div class="k">FPY (aprobación a la 1.ª)</div>
-        <div class="v num">${pct(fpy)}</div>
-        <div class="s num">${okCount} OK · ${badRows.length} defecto</div>
-      </div>
-      <div class="st-kpi ${autoCls}">
-        <div class="k">Automatización IA</div>
-        <div class="v num">${pct(autoRate)}</div>
-        <div class="s num">${reviewCount} a Por revisar</div>
-      </div>
-      <div class="st-kpi ${disCls}">
-        <div class="k">Desacuerdo IA vs QA</div>
-        <div class="v num">${disRate !== null ? pct(disRate) : '—'}</div>
-        <div class="s num">${reviewed.length ? `${disagreed.length}/${reviewed.length} revisadas${disAlert ? ' · reentrenar' : ''}` : 'Sin revisiones QA aún'}</div>
-      </div>
-      <div class="st-kpi">
-        <div class="k">Severidad media (-seg)</div>
-        <div class="v num">${avgArea != null ? avgArea.toLocaleString('es') + ' px' : '—'}</div>
-        <div class="s num">${regsPerBad != null ? `${regsPerBad.toFixed(1)} reg./pieza mala` : 'Sin rechazos'}</div>
-      </div>
-      <div class="st-kpi">
-        <div class="k">Confianza media</div>
-        <div class="v num">${avgConf !== null ? pct(avgConf) : '—'}</div>
-        <div class="s num">Vigila drift en planta</div>
-      </div>
-      <div class="st-kpi ${latCls}">
-        <div class="k">Latencia media / P95</div>
-        <div class="v num">${p95Ms != null ? `${p95Ms} ms` : '—'}</div>
-        <div class="s num">${avgMs != null ? `Media ${avgMs} ms · meta <500` : '—'}</div>
+    <div class="st-mini-row">
+      ${donutSVG(m.okCount, m.revCount, m.badCount, 68, 9, pct(m.fpy, 0), 'FPY')}
+      <div class="st-mini-stats">
+        <div class="st-mini-stat ${fpyCls}"><div class="k">OK / Defecto</div><div class="v num">${m.okCount} / ${m.badCount}</div></div>
+        <div class="st-mini-stat"><div class="k">Automatización</div><div class="v num">${pct(m.autoRate, 0)}</div></div>
+        <div class="st-mini-stat"><div class="k">Latencia media</div><div class="v num">${m.avgMs != null ? m.avgMs + ' ms' : '—'}</div></div>
+        <div class="st-mini-stat"><div class="k">Falla líder</div><div class="v" style="font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(topName)}</div></div>
       </div>
     </div>
-    ${actionHTML}
-  </div>`;
+    <div class="st-cta"><span>Ver tablero completo y 4 gráficas</span><span>Abrir →</span></div>
+  </button>`;
 }
+
+function openStationDashboard(stationCode) {
+  const st = STATIONS.find((x) => x.code === stationCode);
+  const m = computeStationMetrics(stationCode);
+  const fpyCls = m.fpy == null ? '' : m.fpy >= 0.85 ? 'ok' : m.fpy >= 0.6 ? 'rev' : 'bad';
+  const autoCls = m.autoRate == null ? '' : m.autoRate >= 0.8 ? 'ok' : m.autoRate >= 0.65 ? 'rev' : 'bad';
+  const disCls = m.disRate === null ? '' : m.disAlert ? 'bad' : 'ok';
+  const latCls = m.p95Ms != null ? (m.p95Ms < 500 ? 'ok' : 'rev') : '';
+
+  const paretoRows = m.defList.length ? m.defList.map(([lbl, cnt]) => {
+    const info = cls(lbl);
+    const share = m.badCount ? Math.round((cnt / m.badCount) * 100) : 0;
+    return `<div class="pareto-row">
+      <div class="top"><span><span class="dot" style="display:inline-block;width:9px;height:9px;border-radius:3px;background:${info.color};margin-right:6px"></span><b>${esc(info.name)}</b></span>
+        <span class="num">${cnt} pieza${cnt === 1 ? '' : 's'} (${share}%)</span></div>
+      <div class="track"><i style="width:${share}%;background:${info.color}"></i></div>
+    </div>`;
+  }).join('') : '<p class="muted" style="margin:6px 0 0;font-size:13px">Sin defectos registrados todavía.</p>';
+
+  let actionBanner;
+  if (m.topDef) {
+    const info = cls(m.topDef[0]);
+    const share = m.badCount ? Math.round((m.topDef[1] / m.badCount) * 100) : 0;
+    actionBanner = `<div class="st-action bad">
+      <b>Acción recomendada en máquina · Falla líder: ${esc(info.name)} (${share}% de rechazos)</b>
+      <span>${esc(info.action || 'Revisar parámetros del proceso en estación.')}</span>
+    </div>`;
+  } else if (m.total > 0) {
+    actionBanner = `<div class="st-action ok">
+      <b>Operación dentro de tolerancia en ${esc(stationCode)}</b>
+      <span>Todas las piezas registradas (${m.okCount}) fueron aprobadas como OK.</span>
+    </div>`;
+  } else {
+    actionBanner = `<div class="st-action"><b>Sin datos aún</b><span>Inspecciona una imagen en la UI o mediante <code>curl</code> para poblar las gráficas.</span></div>`;
+  }
+
+  openModal(`
+    <div class="modal-head">
+      <span class="pill ok">${esc(stationCode)}</span>
+      <b>Tablero operativo · ${esc(st?.name || stationCode)} (${m.total} inspecciones en ${S.demo ? 'demo' : 'SQLite'})</b>
+      <span style="flex:1"></span>
+      <button class="btn sm" id="dash-refresh">Actualizar</button>
+      <button class="btn sm x" data-close>Cerrar</button>
+    </div>
+    <div class="modal-body">
+      <div class="dash-kpis">
+        <div class="st-kpi ${fpyCls}"><div class="k">FPY (aprobación a la 1.ª)</div><div class="v num">${pct(m.fpy)}</div><div class="s num">${m.okCount} OK · ${m.badCount} defecto</div></div>
+        <div class="st-kpi ${autoCls}"><div class="k">Tasa de automatización IA</div><div class="v num">${pct(m.autoRate)}</div><div class="s num">${m.modelRevCount} enviadas a Por revisar</div></div>
+        <div class="st-kpi ${disCls}"><div class="k">Desacuerdo IA vs QA (MLOps)</div><div class="v num">${m.disRate !== null ? pct(m.disRate) : '—'}</div><div class="s num">${m.reviewed.length ? `${m.disagreed.length}/${m.reviewed.length} revisadas${m.disAlert ? ' · ¡Alerta >10%!' : ' · estable'}` : 'Sin revisiones QA aún'}</div></div>
+        <div class="st-kpi"><div class="k">Severidad media (-seg)</div><div class="v num">${m.avgArea != null ? m.avgArea.toLocaleString('es') + ' px' : '—'}</div><div class="s num">${m.regsPerBad != null ? `${m.regsPerBad.toFixed(1)} regiones / pieza mala` : 'Sin rechazos'}</div></div>
+        <div class="st-kpi"><div class="k">Confianza media · Hoy</div><div class="v num">${pct(m.avgConf)}</div><div class="s num">${m.todayCount} hoy · ${m.total} acumuladas</div></div>
+        <div class="st-kpi ${latCls}"><div class="k">Latencia P95 / Media</div><div class="v num">${m.p95Ms != null ? m.p95Ms + ' ms' : '—'}</div><div class="s num">${m.avgMs != null ? `Media ${m.avgMs} ms · meta <500 ms` : '—'}</div></div>
+      </div>
+
+      ${actionBanner}
+
+      <div class="dash-charts">
+        <div class="chart-card">
+          <h4>Distribución de veredictos (FPY)</h4>
+          <p class="sub">Proporción final de piezas aprobadas, en revisión y rechazadas</p>
+          <div class="donut-wrap">
+            ${donutSVG(m.okCount, m.revCount, m.badCount, 136, 18, m.total ? pct(m.fpy, 0) : '—', 'FPY OK')}
+            <div class="donut-leg">
+              <div class="item"><span class="dot" style="background:#1b8a4b"></span><span>OK (aprobadas)</span><span class="val num">${m.okCount}</span></div>
+              <div class="item"><span class="dot" style="background:#d98a0b"></span><span>Por revisar</span><span class="val num">${m.revCount}</span></div>
+              <div class="item"><span class="dot" style="background:#cc362b"></span><span>Defecto (rechazadas)</span><span class="val num">${m.badCount}</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="chart-card">
+          <h4>Pareto de defectos en ${esc(stationCode)}</h4>
+          <p class="sub">Frecuencia por clase detectada para priorizar ajustes en planta</p>
+          ${paretoRows}
+        </div>
+
+        <div class="chart-card">
+          <h4>Tendencia de confianza por inspección</h4>
+          <p class="sub">Monitoreo de deriva (drift) frente a los umbrales 0.12 y 0.35</p>
+          ${confidenceTrendSVG(m.rows)}
+        </div>
+
+        <div class="chart-card">
+          <h4>Latencia de inferencia por pieza (ms)</h4>
+          <p class="sub">Tiempo de respuesta ONNX frente a la meta operativa de 500 ms</p>
+          ${latencyBarsSVG(m.rows)}
+        </div>
+      </div>
+    </div>`, { wide: true });
+
+  $('dash-refresh')?.addEventListener('click', async () => {
+    await loadHistory();
+    openStationDashboard(stationCode);
+    toast('Gráficas actualizadas desde SQLite');
+  });
+}
+
+$('stations-grid').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-open-dash]');
+  if (btn) openStationDashboard(btn.dataset.openDash);
+});
 
 function renderStations() {
   const steps = [
