@@ -285,6 +285,21 @@ table.tbl { width: 100%; border-collapse: collapse; }
 .how.instr { background: #efeafb; color: #6f4ed1; }
 .how.out { background: var(--soft); color: var(--tx-3); }
 .how.plan { background: var(--info-bg); color: var(--info); }
+.st-live { background: #faf9f6; border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin: 0 0 14px; }
+.st-live-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; font-size: 12px; font-weight: 600; color: var(--tx-2); }
+.st-kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.st-kpi { background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 9px 10px; }
+.st-kpi .k { font-size: 11px; color: var(--tx-3); line-height: 1.2; }
+.st-kpi .v { font-size: 17px; font-weight: 700; letter-spacing: -.3px; margin-top: 2px; line-height: 1.15; }
+.st-kpi .s { font-size: 11px; color: var(--tx-2); margin-top: 2px; line-height: 1.25; }
+.st-kpi.ok .v { color: var(--ok); }
+.st-kpi.rev .v { color: var(--rev); }
+.st-kpi.bad .v { color: var(--bad); }
+.st-action { margin-top: 9px; padding: 9px 11px; border-radius: 9px; font-size: 12px; line-height: 1.35; background: var(--card); border: 1px solid var(--line); }
+.st-action.bad { background: var(--bad-bg); border-color: #f3c4c0; color: #7a221b; }
+.st-action.rev { background: var(--rev-bg); border-color: #f0d7a0; color: #784b06; }
+.st-action.ok { background: var(--ok-bg); border-color: #bce0ca; color: #165432; }
+.st-action b { display: block; margin-bottom: 2px; }
 .note { background: var(--info-bg); color: #24497f; border-radius: 12px; padding: 12px 16px; font-size: 13.5px; margin-top: 20px; }
 
 /* ---------------------------------------------------------------- modelo y servicio */

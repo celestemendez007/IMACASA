@@ -27,14 +27,17 @@ const CLASSES = {
   mal_desbarbado: {
     name: 'Mal desbarbado', color: '#f59e0b',
     desc: 'Rebaba, exceso de plástico o colada en los bordes o en la unión con la hoja.',
+    action: 'Revisar operación de desbarbado y desgaste en el borde del molde.',
   },
   abolladura_mal_inyectado: {
     name: 'Mal inyectado', color: '#e0368a',
     desc: 'Abolladura, rechupe, marcas de flujo o plástico dañado junto al remache.',
+    action: 'Revisar presión, temperatura y tiempo de enfriamiento en la inyectora.',
   },
   desfase: {
     name: 'Desfase de cacha', color: '#3b82f6',
     desc: 'Escalón o separación visible entre las dos mitades de la cacha.',
+    action: 'Revisar cierre, guías y alineación entre mitades del molde.',
   },
 };
 const UNKNOWN_CLASS = { name: 'Defecto', color: '#64748b', desc: 'Clase no reconocida por la interfaz.' };
@@ -451,7 +454,7 @@ function go(view) {
   document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('on', v.id === 'view-' + view));
   if (view === 'history') { renderHistory(); if (!S.demo && !S.staticBuild) loadHistory(); }
-  if (view === 'stations') renderStations();
+  if (view === 'stations') { renderStations(); if (!S.demo && !S.staticBuild) loadHistory(); }
   if (view === 'model') renderModel();
   window.scrollTo(0, 0);
 }
@@ -758,6 +761,7 @@ async function setQA(id, status) {
   toast(`Pieza marcada como ${STATUS[status].label}`);
   if (S.current?.entryId === id) { renderResultPanel(); attachHoverHighlight(); }
   if (S.view === 'history') renderHistory();
+  if (S.view === 'stations') renderStations();
 }
 
 /* =====================================================================
@@ -781,22 +785,25 @@ async function loadHistory() {
     S.history = store.get('localStorage', HISTORY_KEY) || [];
     updateHistoryCount();
     if (S.view === 'history') renderHistory();
+    if (S.view === 'stations') renderStations();
     return;
   }
   try {
-    const r = await apiFetch(`/history?limit=${HISTORY_MAX}`, { timeout: 10000 });
+    const r = await apiFetch('/history?limit=500', { timeout: 10000 });
     if (r.status === 401) { forceLogout('La sesión expiró o las credenciales cambiaron.'); return; }
     if (r.ok) {
       const data = await r.json();
       S.history = Array.isArray(data.items) ? data.items : [];
       updateHistoryCount();
       if (S.view === 'history') renderHistory();
+      if (S.view === 'stations') renderStations();
       return;
     }
   } catch { /* fallback a caché local */ }
   S.history = store.get('localStorage', HISTORY_KEY) || [];
   updateHistoryCount();
   if (S.view === 'history') renderHistory();
+  if (S.view === 'stations') renderStations();
 }
 function saveHistory() {
   if (S.demo || S.staticBuild) {
@@ -977,22 +984,139 @@ $('history-clear').addEventListener('click', () => {
  * 8. ESTACIONES
  * ===================================================================== */
 
+$('stations-refresh')?.addEventListener('click', async () => {
+  await loadHistory();
+  renderStations();
+  toast(S.demo ? 'Métricas en modo demo actualizadas' : 'Métricas de PC12 actualizadas desde SQLite');
+});
+
+function stationLiveMetricsHTML(stationCode) {
+  const rows = S.history.filter((e) => (e.station || 'PC12') === stationCode);
+  const total = rows.length;
+  if (!total) {
+    return `<div class="st-live">
+      <div class="st-live-head"><span>Métricas operativas en vivo (SQLite)</span><span class="pill neutral">Sin datos</span></div>
+      <p class="muted" style="margin:0;font-size:12.5px">Ejecuta inspecciones en <b>Inspeccionar</b> o por <code>curl</code> para ver FPY, defecto dominante, automatización, severidad y desacuerdo QA.</p>
+    </div>`;
+  }
+
+  // 1. FPY (First Pass Yield = % OK tras revisión QA si existe)
+  const okCount = rows.filter((e) => finalStatus(e) === 'OK').length;
+  const badRows = rows.filter((e) => finalStatus(e) === 'DEFECTO');
+  const fpy = okCount / total;
+  const fpyCls = fpy >= 0.85 ? 'ok' : fpy >= 0.6 ? 'rev' : 'bad';
+
+  // 2. Tasa de automatización (% resuelto por la IA sin ir a Por revisar)
+  const reviewCount = rows.filter((e) => e.status === 'POR_REVISAR').length;
+  const autoRate = (total - reviewCount) / total;
+  const autoCls = autoRate >= 0.8 ? 'ok' : autoRate >= 0.65 ? 'rev' : 'bad';
+
+  // 3. Desacuerdo IA vs QA (alerta MLOps > 10%)
+  const reviewed = rows.filter((e) => e.qa);
+  const disagreed = reviewed.filter((e) => e.qa.status !== e.verdict);
+  const disRate = reviewed.length ? disagreed.length / reviewed.length : null;
+  const disAlert = disRate !== null && disRate > 0.1;
+  const disCls = disRate === null ? '' : disAlert ? 'bad' : 'ok';
+
+  // 4. Severidad media del defecto (área en px y regiones por pieza rechazada)
+  const allDets = badRows.flatMap((e) => e.detections || []);
+  const areas = allDets.map((d) => d.area ?? d.area_px).filter((a) => typeof a === 'number' && a > 0);
+  const avgArea = areas.length ? Math.round(areas.reduce((s, a) => s + a, 0) / areas.length) : null;
+  const regsPerBad = badRows.length ? (allDets.length / badRows.length) : null;
+
+  // 5. Volumen (hoy / total), confianza media y latencia P95
+  const todayStr = dateKey(new Date());
+  const todayCount = rows.filter((e) => dateKey(new Date(e.ts)) === todayStr).length;
+  const confs = rows.map((e) => e.confidence).filter((c) => typeof c === 'number' && !isNaN(c));
+  const avgConf = confs.length ? confs.reduce((s, c) => s + c, 0) / confs.length : null;
+  const msList = rows.map((e) => e.ms).filter((m) => typeof m === 'number' && !isNaN(m)).sort((a, b) => a - b);
+  const avgMs = msList.length ? Math.round(msList.reduce((s, m) => s + m, 0) / msList.length) : null;
+  const p95Ms = msList.length ? Math.round(msList[Math.min(msList.length - 1, Math.ceil(msList.length * 0.95) - 1)]) : null;
+  const latCls = p95Ms != null ? (p95Ms < 500 ? 'ok' : 'rev') : '';
+
+  // 6. Defecto dominante (Pareto) + acción sugerida en inyectora/molde
+  const defCounts = {};
+  badRows.forEach((e) => {
+    const labels = [...new Set((e.detections || []).map((d) => d.label).filter(Boolean))];
+    if (!labels.length && e.primary) labels.push(e.primary);
+    labels.forEach((l) => { defCounts[l] = (defCounts[l] || 0) + 1; });
+  });
+  const topDef = Object.entries(defCounts).sort((a, b) => b[1] - a[1])[0] || null;
+  let actionHTML;
+  if (topDef) {
+    const [lbl, cnt] = topDef;
+    const info = cls(lbl);
+    const share = badRows.length ? Math.round((cnt / badRows.length) * 100) : 0;
+    actionHTML = `<div class="st-action bad">
+      <b>Defecto dominante: ${esc(info.name)} (${cnt}/${badRows.length} rechazos · ${share}%)</b>
+      <span>Acción sugerida: ${esc(info.action || 'Revisar parámetros de proceso en estación PC12.')}</span>
+    </div>`;
+  } else {
+    actionHTML = `<div class="st-action ok">
+      <b>Sin defectos registrados en ${esc(stationCode)}</b>
+      <span>Operación dentro de tolerancia · ${okCount} pieza${okCount === 1 ? '' : 's'} aprobada${okCount === 1 ? '' : 's'}.</span>
+    </div>`;
+  }
+
+  return `<div class="st-live">
+    <div class="st-live-head">
+      <span>KPIs de planta en vivo (${S.demo ? 'demo' : 'SQLite'})</span>
+      <span class="pill ${disAlert ? 'bad' : 'ok'}">${disAlert ? 'Alerta MLOps >10%' : `${todayCount} hoy · ${total} total`}</span>
+    </div>
+    <div class="st-kpis">
+      <div class="st-kpi ${fpyCls}">
+        <div class="k">FPY (aprobación a la 1.ª)</div>
+        <div class="v num">${pct(fpy)}</div>
+        <div class="s num">${okCount} OK · ${badRows.length} defecto</div>
+      </div>
+      <div class="st-kpi ${autoCls}">
+        <div class="k">Automatización IA</div>
+        <div class="v num">${pct(autoRate)}</div>
+        <div class="s num">${reviewCount} a Por revisar</div>
+      </div>
+      <div class="st-kpi ${disCls}">
+        <div class="k">Desacuerdo IA vs QA</div>
+        <div class="v num">${disRate !== null ? pct(disRate) : '—'}</div>
+        <div class="s num">${reviewed.length ? `${disagreed.length}/${reviewed.length} revisadas${disAlert ? ' · reentrenar' : ''}` : 'Sin revisiones QA aún'}</div>
+      </div>
+      <div class="st-kpi">
+        <div class="k">Severidad media (-seg)</div>
+        <div class="v num">${avgArea != null ? avgArea.toLocaleString('es') + ' px' : '—'}</div>
+        <div class="s num">${regsPerBad != null ? `${regsPerBad.toFixed(1)} reg./pieza mala` : 'Sin rechazos'}</div>
+      </div>
+      <div class="st-kpi">
+        <div class="k">Confianza media</div>
+        <div class="v num">${avgConf !== null ? pct(avgConf) : '—'}</div>
+        <div class="s num">Vigila drift en planta</div>
+      </div>
+      <div class="st-kpi ${latCls}">
+        <div class="k">Latencia media / P95</div>
+        <div class="v num">${p95Ms != null ? `${p95Ms} ms` : '—'}</div>
+        <div class="s num">${avgMs != null ? `Media ${avgMs} ms · meta <500` : '—'}</div>
+      </div>
+    </div>
+    ${actionHTML}
+  </div>`;
+}
+
 function renderStations() {
   const steps = [
     ['Captura', 'Cámara cenital en cabina o tablet de QA'],
     ['Envío', 'POST /predict por el túnel HTTPS con Basic Auth'],
     ['Inferencia', `${MODEL_FACTS.name} en ONNX dentro de Docker`],
     ['Veredicto', 'OK, Por revisar o Defecto con máscara en pantalla'],
-    ['Registro', 'Historial y revisión de QA para reentrenar'],
+    ['Registro', 'SQLite persistente + revisión QA para reentrenar'],
   ];
   $('flow').innerHTML = steps.map(([t, d], i) => `<div class="step"><div class="n">${i + 1}</div><b>${t}</b><span>${d}</span></div>`).join('');
 
   $('stations-grid').innerHTML = STATIONS.map((s) => {
     const counts = s.points.reduce((a, p) => ((a[p.how] = (a[p.how] || 0) + 1), a), {});
+    const liveBlock = s.active ? stationLiveMetricsHTML(s.code) : '';
     return `<div class="card card-pad station ${s.active ? 'active' : ''}">
       <div class="station-head"><h3>${s.name}</h3><span class="code">${s.code}</span>
         ${s.active ? '<span class="pill ok">Conectada</span>' : '<span class="pill neutral">Planificada</span>'}</div>
       <p class="desc">${esc(s.desc)}</p>
+      ${liveBlock}
       ${s.points.map((p) => `<div class="point"><div class="nm">${esc(p.name)}<small>${esc(p.note)}</small></div><span class="how ${HOW[p.how][0]}">${HOW[p.how][1]}</span></div>`).join('')}
       <p class="faint" style="font-size:12px;margin:10px 0 0">${Object.entries(counts).map(([k, n]) => `${n} ${HOW[k][1].toLowerCase()}`).join(' · ')}</p>
     </div>`;
