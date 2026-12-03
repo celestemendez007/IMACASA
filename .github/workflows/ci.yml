@@ -1,0 +1,110 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    name: Linter y pruebas del contrato
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar librerías del sistema para OpenCV
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+
+      - name: Instalar dependencias (PyTorch CPU + servicio + herramientas de prueba)
+        run: |
+          pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir -r requirements.txt ruff pytest httpx
+
+      - name: Ejecutar linter (ruff)
+        run: ruff check --select E9,F63,F7,F82 api.py inference_service.py tests/
+
+      - name: Ejecutar 16 pruebas del contrato de la API
+        env:
+          AUTH_USER: imacasa
+          AUTH_PASS: Camisas2026
+          VISIA_BUILD: ${{ github.sha }}
+        run: pytest -q tests/
+
+  docker:
+    name: Construcción, prueba y publicación Docker
+    runs-on: ubuntu-latest
+    needs: lint-and-test
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Construir imagen Docker
+        run: |
+          docker build \
+            --build-arg VISIA_BUILD=${{ github.sha }} \
+            -t imacasa-pc12:ci .
+
+      - name: Probar endpoints /health, /info y /predict contra el contenedor
+        run: |
+          docker run -d --name ci-api -p 8000:8000 \
+            -e AUTH_USER=imacasa \
+            -e AUTH_PASS=Camisas2026 \
+            imacasa-pc12:ci
+
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8000/health > /dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          curl -sf http://localhost:8000/health | grep -q '"status":"ok"'
+
+          STATUS_401=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8000/info)
+          test "$STATUS_401" -eq 401
+
+          curl -sf -u imacasa:Camisas2026 http://localhost:8000/info | grep -q '"modo":"c"'
+
+          curl -sf -u imacasa:Camisas2026 \
+            -F "file=@pruebas/IMG_2870.jpeg" \
+            http://localhost:8000/predict | grep -q '"verdict":"DEFECTO"'
+
+      - name: Detener contenedor de prueba
+        if: always()
+        run: docker rm -f ci-api || true
+
+      - name: Iniciar sesión en GitHub Container Registry (GHCR)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publicar imagen en GHCR (etiquetada con el commit)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/${OWNER}/imacasa-pc12"
+          docker tag imacasa-pc12:ci "${IMAGE}:${{ github.sha }}"
+          docker tag imacasa-pc12:ci "${IMAGE}:latest"
+          docker push "${IMAGE}:${{ github.sha }}"
+          docker push "${IMAGE}:latest"

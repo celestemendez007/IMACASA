@@ -1,147 +1,740 @@
-# VisIA — Modelo de Inspección Visual IMACASA (Estación PC12 Inyectado)
+# Inspección Visual de Defectos Asistida por IA en Línea de Producción de Machetes IMACASA
 
-Modelo **YOLOv8s-seg** entrenado a resolución **`800×800`** y exportado a **ONNX** para la detección y segmentación de defectos en mangos de machetes inyectados (inyectados puros e inyectados con remaches), listo para integrarse en el backend **FastAPI**, túnel e interfaz de **VisIA**.
+**Instituto Kriete de Ingeniería y Ciencias · Ingeniería de la IA (2026.12.02)**  
+**Documento Técnico de Implementación y Plan de Desarrollo (Entrega 2) — Equipo Camisas · Estación PC12 Inyectado**
 
 ---
 
-## Contenido del repositorio
-
-| Archivo / Carpeta | Descripción |
+| Campo | Detalle |
 | :--- | :--- |
-| `weights/best_pc12_800.onnx` | **Modelo recomendado para producción/CPU** (ONNX `opset=12`, `45.3 MB`, `imgsz=800`). |
-| `weights/best_pc12_800.pt` | Pesos PyTorch equivalentes (`22.8 MB`, útil si el servidor tiene GPU CUDA). |
-| `inference_service.py` | Módulo reutilizable (`PC12InspectionService`) + `APIRouter` / app FastAPI lista para usar. |
-| `requirements.txt` | Dependencias mínimas necesarias para ejecutar la inferencia y la API. |
-| `evaluacion_reporte_*_800*.json` | Reportes JSON con las métricas oficiales en `val` y `test` (GPU y CPU ONNX). |
-| `split_dataset.py`, `train_yolo.py`, `evaluar_modelo.py` | Scripts reproducibles de entrenamiento y evaluación (ver `README_PIPELINE.md`). |
+| **Equipo y Estación** | Equipo Camisas — Estación **PC12: Inyectado** (integrado en la plataforma **VisIA** junto a **PC08 Enderezado** y **PC10 Montaje**) |
+| **Integrantes** | Arlette Catalán, Eduardo Torruella, Keylen Méndez y Fabiola Guardado |
+| **Repositorio Git** | https://github.com/celestemendez007/IMACASA |
+| **URL Pública del Túnel** | https://href-calculators-firewall-technologies.trycloudflare.com *(Interfaz en `/ui`; `/health` público; `/info` y `/predict` con Basic Auth)* |
+| **Modelo de Producción** | `YOLOv8s-seg` a `800 × 800 px` exportado a ONNX (`weights/best_pc12_800.onnx`, `45.27 MB`) y respaldo PyTorch (`weights/best_pc12_800.pt`, `22.77 MB`) |
+| **API, Túnel y Seguridad** | FastAPI + ONNX Runtime (`api.py` + `inference_service.py`) en Docker, expuesto vía Cloudflare Tunnel (`cloudflared`, HTTPS/TLS) con HTTP Basic Auth (`imacasa:Camisas2026`) |
 
 ---
 
-## 1. Instalación rápida (entorno de inferencia)
+## Tabla de Contenidos
 
-Requiere **Python 3.10–3.12**.
+1. [Alcance del Detector, Modelo y Pipeline de Inferencia](#1-alcance-del-detector-modelo-y-pipeline-de-inferencia)
+2. [Demo del Modelo: Métricas, Ejemplos y Fallas](#2-demo-del-modelo-métricas-ejemplos-y-fallas)
+3. [Servicio de Inferencia, API FastAPI, Docker y Túnel Público](#3-servicio-de-inferencia-api-fastapi-docker-y-túnel-público)
+4. [Interfaz de Usuario Web (VisIA)](#4-interfaz-de-usuario-web-visia)
+5. [Arquitectura e Integración de las Tres Estaciones](#5-arquitectura-e-integración-de-las-tres-estaciones)
+6. [Esquema de Implementación en Planta](#6-esquema-de-implementación-en-planta)
+7. [Prácticas de MLOps](#7-prácticas-de-mlops)
+8. [Plan de Desarrollo a 6 Meses](#8-plan-de-desarrollo-a-6-meses)
+9. [Datos: ¿Cuántas Imágenes para Producción?](#9-datos-cuántas-imágenes-para-producción)
+10. [Conclusiones y Trabajo Futuro](#10-conclusiones-y-trabajo-futuro)
+- [Referencias](#referencias)
+- [Anexo A. Guía de Reproducción](#anexo-a-guía-de-reproducción)
+- [Anexo B. Ejemplo de Respuesta del Contrato](#anexo-b-ejemplo-de-respuesta-del-contrato)
+- [Anexo C. Estructura del Repositorio](#anexo-c-estructura-del-repositorio)
+- [Anexo D. Validación Inicial del Router Base sobre el Túnel](#anexo-d-validación-inicial-del-router-base-sobre-el-túnel)
+- [Anexo E. Vistas Adicionales de la Interfaz VisIA](#anexo-e-vistas-adicionales-de-la-interfaz-visia)
+- [Anexo F. Construcción del Dataset: Adquisición, Curación y EDA](#anexo-f-construcción-del-dataset-adquisición-curación-y-eda)
+- [Anexo G. Segmentación en Roboflow, Descarga de Coordenadas y Corrección EXIF](#anexo-g-segmentación-en-roboflow-descarga-de-coordenadas-y-corrección-exif)
+- [Anexo H. División del Dataset y Entrenamiento](#anexo-h-división-del-dataset-y-entrenamiento)
+- [Anexo I. Comparativa de Resolución y Selección del Modelo](#anexo-i-comparativa-de-resolución-y-selección-del-modelo)
+
+---
+
+## 1. Alcance del Detector, Modelo y Pipeline de Inferencia
+
+El proceso completo de construcción del dataset (inventario, auditoría, EDA, etiquetado en Roboflow y corrección EXIF), la división 70/15/15, el entrenamiento y la comparativa de resolución están documentados en los [Anexos F a I](#anexo-f-construcción-del-dataset-adquisición-curación-y-eda). Esta sección resume lo que responde el demo.
+
+### 1.1. Alcance del Detector: Modo `(c)` y Pipeline de Inferencia
+
+Declaramos el alcance **`(c)` detección, clasificación y localización**: por cada pieza el servicio devuelve el veredicto y, por cada defecto encontrado, su clase y su caja delimitadora (además de su máscara poligonal). Lo elegimos frente a `(a)` y `(b)` por tres razones:
+
+- **Tenemos las etiquetas que `(c)` exige:** 332 polígonos en 250 imágenes con defecto, separados en tres clases ([Tabla 12](#anexo-h-división-del-dataset-y-entrenamiento)). El modelo aprende clase y posición, no solo que la pieza falla.
+- **La clase dice qué corregir en la inyectora:** una rebaba (`mal_desbarbado`) apunta al desbarbado o al desgaste del molde; una abolladura o marca de flujo (`abolladura_mal_inyectado`) a parámetros de inyección y temperatura; un desfase (`desfase`) al cierre del molde. Con `(a)` o `(b)` QA sabría que la pieza falla, pero no por qué.
+- **El veredicto binario sigue siendo robusto:** la pieza se rechaza si existe *alguna* región sospechosa, aunque el modelo confunda la clase.
+
+> **Limitación honesta:** `desfase` cuenta únicamente con **22 imágenes** totales y **3 instancias en `test`**, por lo que su métrica por clase todavía no es confiable; el plan de datos ([Sección 9](#9-datos-cuántas-imágenes-para-producción)) le da prioridad de captura.
+
+**Pipeline de inferencia:** Cada petición a `POST /predict` sigue cinco pasos:
+1. Recepción de la imagen con **HTTP Basic Auth**.
+2. Corrección de orientación **EXIF** y *letterbox* a `800 × 800 px`.
+3. Inferencia **ONNX** en CPU (`CPUExecutionProvider`).
+4. Filtrado de máscaras menores a `150 px` con asignación del estado de la pieza (`OK` / `Por revisar` / `Defecto`).
+5. Respuesta JSON según el contrato oficial (detallado en la [Sección 3.1](#31-arquitectura-del-backend-inference_servicepy-y-apipy)).
+
+### 1.2. Modelo Elegido: `YOLOv8s-seg`
+
+Se seleccionó **YOLOv8s-seg** (Ultralytics `8.4.177`, **11.78M parámetros**, 85 capas fusionadas, `62.4 GFLOPs` a `800 × 800 px`) como modelo unificado de segmentación de instancias multi-clase [1, 2]:
+
+- **Un solo modelo unificado frente a tres redes separadas:** En una sola pasada predice simultáneamente cajas delimitadoras, clases, confidencias y máscaras poligonales para las 3 clases de defecto, evitando triplicar la latencia, la memoria VRAM/RAM y la complejidad operativa.
+- **Segmentación de instancias (`-seg`):** Permite medir el **área real en píxeles (`area_px`)** de cada defecto irregular (rebabas finas o manchas de flujo), habilitando un filtro geométrico contra falsos positivos diminutos en bordes y logotipos.
+- **Portabilidad *Edge*:** El modelo exportado a ONNX pesa solo **45.27 MB** y corre en CPU estándar sin requerir servidores en la nube.
+
+---
+
+## 2. Demo del Modelo: Métricas, Ejemplos y Fallas
+
+Los ejemplos reales del servicio en funcionamiento —un caso con defecto y uno `OK` con su respuesta JSON y las máscaras y cajas dibujadas— están en las [Figuras 7 y 8](#42-módulos-funcionales-implementados). Los casos en que el demo falla se analizan en la [Sección 2.3](#23-análisis-visual-de-errores-error-analysis).
+
+### 2.1. Selección de Métricas para una Empresa Manufacturera (IMACASA)
+
+En un entorno industrial real como IMACASA, evaluar un modelo solo con `mAP@50` o *Accuracy* resulta insuficiente porque no refleja el costo asimétrico de los errores en planta. Por ello seleccionamos cuatro métricas orientadas a decisión de negocio:
+
+1. **Tasa de Falsos Negativos (`FNR`) y Captura de Defectos (*Recall* por pieza):** Es la métrica más crítica para IMACASA. Un falso negativo implica despachar al cliente un machete con rebaba cortante, remache dañado o desfase de cacha, generando riesgos de seguridad, reclamos y pérdida de reputación.
+2. **Tasa de Falsos Positivos sobre piezas `OK` (`FPR` / *False Alarm Rate*):** Mide qué fracción de machetes sanos es rechazada erróneamente. Un `FPR` alto provoca retrabajos innecesarios, frena la estación PC12 y hace que los operadores desconfíen de la herramienta.
+3. **`Mask mAP@50` y `Mask mAP@50-95` + Filtro de área mínima (`150 px`):** Verifica que la red segmenta el defecto real (y no ruido del fondo o relieves del logotipo `IMACASA`) con contornos útiles para el operador.
+4. **Latencia de inferencia por pieza (`P50` / `P95` en CPU ONNX y GPU):** Valida que el tiempo de respuesta en hardware local acompañe el ritmo de inspección de la cabina de calidad.
+
+### 2.2. Resultados en las Métricas Empresariales con Doble Umbral (VisIA)
+
+Para resolver el compromiso clásico entre `FPR` y `FNR` sin sacrificar calidad ni eficiencia, se realizó un barrido de umbrales sobre las **87 fotos de `test`** (`48 OK` + `39 defectos`) y se configuró un esquema de **3 estados operativos** en VisIA:
+
+**Tabla 1:** Resultados del barrido de umbrales del modelo `best_pc12_800` sobre el conjunto `test` (`min_mask_area=150 px`).
+
+| Umbral (`conf`) | FPR en `OK` (`n = 48`) | FNR defectos (`n = 39`) | Captura (Recall) | Función en el Sistema VisIA |
+| :---: | :---: | :---: | :---: | :--- |
+| **`>= 0.12`** | `6/48 (12.50%)` | **`7/39 (17.95%)`** | **`82.1%`** | **`review_conf` → "Por revisar"** *(minimiza escapes)* |
+| `>= 0.15` | `6/48 (12.50%)` | `9/39 (23.08%)` | `76.9%` | Alternativa conservadora de revisión |
+| `>= 0.25` | `4/48 (8.33%)` | `13/39 (33.33%)` | `66.7%` | Punto estándar de evaluación |
+| **`>= 0.35`** | **`1/48 (2.08%)`** | `15/39 (38.46%)` | `61.5%` | **`defect_conf` → "Defecto"** *(rechazo automático)* |
+| `>= 0.45` | **`0/48 (0.00%)`** | `21/39 (53.85%)` | `46.2%` | Rechazo estricto con 0% falsas alarmas |
+
+**Lectura ejecutiva del desempeño:**
+- **Bajo sobre-rechazo automático:** En `defect_conf = 0.35`, el sistema rechaza automáticamente el **61.5%** de los defectos con apenas **2.08% de FPR** (1 de 48 piezas `OK`; `0.00%` en `0.45`).
+- **Alta captura combinada:** Con la banda intermedia **"Por revisar"** (`0.12 <= conf < 0.35`), el **FNR se redujo de 33.33% a 17.95%**, elevando la **captura total de defectos a 82.1%** mientras el **87.5% de las piezas buenas (42/48)** pasan de forma completamente automática como `OK`.
+- **Latencia en borde:** **39.5 ms** promedio en GPU RTX 3050 Ti (`P50: 39.6 ms`, `P95: 54.3 ms`) y **331.5 ms** en CPU i5 con ONNX Runtime (`P50: 313.5 ms`, `P95: 425.0 ms`, `~3 piezas/s`).
+
+| (a) Curva Precision-Recall de máscaras por clase (`val`) | (b) Matriz de confusión normalizada (`val`) |
+| :---: | :---: |
+| ![Curva PR de máscaras](docs/figuras/MaskPR_curve.png) | ![Matriz de confusión normalizada](docs/figuras/confusion_matrix_normalized.png) |
+
+*Figura 1: Evaluación de segmentación por clase y matriz de confusión del modelo final `best_pc12_800`.*
+
+### 2.3. Análisis Visual de Errores (*Error Analysis*)
+
+Al inspeccionar los fallos guardados por `evaluar_modelo.py` en `errores_visuales_800_test/` (Figura 2), se confirmaron dos causas físicas claras de la brecha entre `val` (`0.673`) y `test` (`0.425`):
+
+- **(a) Residuos o etiquetas sueltas en la mesa metálica de fondo:** provocan falsos positivos fuera del mango (`IMG_2189.jpg`), eliminables con un fondo mate controlado en cabina.
+- **(b) Micro-abolladuras de muy bajo contraste negro-sobre-negro (`IMG_2681`):** requieren iluminación LED lateral rasante (`15°–20°`) y ampliar muestras de `desfase` (solo 22 fotos totales) en la siguiente iteración.
+
+| (a) Falso Positivo en `OK` (`IMG_2189.jpg`): detección sobre un residuo en el borde superior de la mesa, no sobre el mango | (b) Falso Negativo en defecto (`IMG_2681`): marca superficial mate de muy bajo contraste (GT en verde) sin luz rasante |
+| :---: | :---: |
+| ![Falso Positivo en OK](docs/figuras/error_fp_ok.jpg) | ![Falso Negativo en defecto](docs/figuras/error_fn_defecto.jpg) |
+
+*Figura 2: Ejemplos reales de Error Analysis sobre el conjunto `test` con `best_pc12_800`.*
+
+---
+
+## 3. Servicio de Inferencia, API FastAPI, Docker y Túnel Público
+
+### 3.1. Arquitectura del Backend (`inference_service.py` y `api.py`)
+
+Para conectar el modelo ONNX con clientes HTTP y la interfaz web se construyó una arquitectura en dos capas desacopladas en FastAPI [3, 4]:
+
+```text
+Flujo de Inferencia en Producción (Estación PC12):
+
+[Imagen JPG/PNG/HEIC] ── POST /predict (Basic Auth) ──▶ [api.py (FastAPI)]
+                      ── bytes ──▶ [inference_service.py (ONNX 800 px)]
+                      ── JSON + polígonos ──▶ [UI VisIA / Cloudflare Tunnel]
+```
+
+- **Motor reutilizable (`inference_service.py`):** Encapsulado en la clase `PC12InspectionService`, carga por defecto `weights/best_pc12_800.onnx` sobre `CPUExecutionProvider` con *warmup* inicial, decodifica `.jpg`/`.png`/`.HEIC` (`pillow-heif`) corrigiendo orientación EXIF, filtra máscaras menores a `150 px` mediante `cv2.contourArea`, simplifica los vértices con Douglas-Peucker (`epsilon=1.5 px`) y clasifica cada pieza en `OK`, `Por revisar` o `Defecto`. También expone un `APIRouter` autenticado bajo `/api/v1/pc12/health` y `/api/v1/pc12/inspect`.
+- **API unificada y contrato de entrega (`api.py`):** Envuelve `PC12InspectionService` implementando los endpoints oficiales del reto y sirviendo la interfaz web en el mismo origen (evitando errores de CORS):
+  - `GET /health` *(público, sin autenticación)*: responde `200 OK` con `{"status": "ok"}`.
+  - `GET /info` *(HTTP Basic Auth)*: sin credenciales devuelve `401 Unauthorized`; autenticado entrega equipo (`Camisas`), estación (`PC12`), versión (`1.0.0`), modo (`c`), modelo, clases, umbrales y `timestamp` UTC.
+  - `POST /predict` *(HTTP Basic Auth, multipart `file`)*: responde en **modo `c`** (detección + clasificación + localización) con `verdict` binario (`OK`/`DEFECTO`), `status` de 3 estados (`OK`/`POR_REVISAR`/`DEFECTO`), `confidence` (en piezas `OK` se reporta `1 - max(score)`), `detections` (`bbox [x, y, w, h]`, `score`, `label`, `status`, `area_px` y `polygon`), `image_size` e `inference_ms`. Por seguridad industrial (`VISIA_REVIEW_AS=DEFECTO`), una pieza `POR_REVISAR` nunca se aprueba automáticamente. Si se solicita `?preview=true`, adjunta un JPEG orientado en Base64 para mostrar fotos `.HEIC` en Chrome.
+  - `GET /` y `/samples`: sirven la interfaz VisIA (`ui/`) y las 6 imágenes de prueba (`pruebas/`).
+
+### 3.2. Ejecución en Docker
+
+El servicio se empaqueta en una imagen Docker y corre como contenedor; incluye el código, el modelo ONNX, la interfaz web y todas sus dependencias, por lo que funciona igual en cualquier computadora con Docker. El `Dockerfile` del repositorio:
+1. Parte de `python:3.12-slim`.
+2. Instala las librerías del sistema que necesita OpenCV (`libgl1`, `libglib2.0-0`).
+3. Instala PyTorch para CPU, porque la inferencia no usa GPU.
+4. Instala las dependencias de `requirements.txt`.
+5. Copia el proyecto y arranca Uvicorn en el puerto `8000`.
 
 ```bash
-# 1. Crear y activar entorno virtual
+docker build -t imacasa-pc12:1.0.0 .
+docker run -d --name imacasa-pc12 --restart unless-stopped -p 8000:8000 \
+  -e AUTH_USER="imacasa" -e AUTH_PASS="<contrasena>" imacasa-pc12:1.0.0
+```
+
+`--restart unless-stopped` reinicia el contenedor si se cae, `-p 8000:8000` publica su puerto en la computadora y las credenciales se pasan al contenedor al arrancarlo con `-e`.
+
+### 3.3. Configuración del Túnel Público (Cloudflare Tunnel)
+
+Para exponer el servicio local hacia internet con certificado HTTPS/TLS automático sin abrir puertos en el router ni configurar DNS manuales, se utilizó **Cloudflare Tunnel (`cloudflared`)** [5] junto con autenticación **HTTP Basic Auth** validada en tiempo constante mediante `secrets.compare_digest`:
+
+```bash
+# El contenedor ya está corriendo en el puerto 8000 (sección anterior)
+docker ps
+
+# Túnel HTTPS público hacia el puerto 8000
+cloudflared tunnel --url http://localhost:8000
+```
+
+El flujo de cada petición es: `Internet → Cloudflare → túnel → contenedor Docker → FastAPI → modelo ONNX`. Las credenciales viajan cifradas porque el túnel usa HTTPS. La URL del túnel es temporal (cambia si se reinicia `cloudflared`), por eso el túnel se mantiene activo durante toda la presentación.
+
+### 3.4. Evidencia del Contrato Final en Docker sobre el Túnel
+
+Las cuatro pruebas que se ejecutarán en vivo durante la presentación se corrieron contra el contenedor Docker del servicio publicado por Cloudflare Tunnel el 2 de diciembre de 2026 (Figuras 3 a 5): `/health` responde `200` sin credenciales, `/info` rechaza con `401` sin credenciales y responde `200` con ellas, y `/predict` devuelve el contrato completo en modo `c`. Para `pruebas/IMG_2870.jpeg` el servicio detectó dos regiones de `mal_desbarbado` (confianzas `0.9146` y `0.5236`).
+
+**Tabla 2:** Pruebas de la entrega sobre `https://href-calculators-firewall-technologies.trycloudflare.com`.
+
+| Prueba | Esperado | Obtenido |
+| :--- | :--- | :--- |
+| `GET /health` | `200` | `200` |
+| `GET /info` sin credenciales | `401` | `401` |
+| `GET /info` con credenciales | `200 + JSON` | `200 + JSON` |
+| `POST /predict` con imagen | `200 + veredicto` | `200 + veredicto (DEFECTO)` |
+
+![Figura 3: Endpoint público /health 200 OK y bloqueo /info 401 Unauthorized sobre el contenedor Docker publicado por el túnel](docs/figuras/fig03_docker_health_auth.png)  
+*Figura 3: (a) `GET /health` sin credenciales: `200 OK` y (b) `GET /info` sin credenciales: `401 Unauthorized` sobre el contenedor Docker publicado por el túnel.*
+
+![Figura 4: GET /info con credenciales](docs/figuras/fig04_docker_info_200.png)  
+*Figura 4: `GET /info` con credenciales: equipo, estación, versión, modo `c`, modelo, clases, umbrales y `timestamp`.*
+
+![Figura 5: POST /predict con pruebas/IMG_2870.jpeg](docs/figuras/fig05_docker_predict_2870.png)  
+*Figura 5: `POST /predict` con `pruebas/IMG_2870.jpeg`: `verdict = DEFECTO`, dos detecciones de `mal_desbarbado` con `bbox`, `score` y `label`, `image_size` e `inference_ms`.*
+
+> **Validación previa:** Antes de unificar el contrato, Arlette validó el *router* base (`/inspect`) sobre el túnel: autenticación `200`/`401`, manejo de errores `400` e inferencia real en `258–273 ms`. Las capturas están en el [Anexo D](#anexo-d-validación-inicial-del-router-base-sobre-el-túnel).
+
+---
+
+## 4. Interfaz de Usuario Web (VisIA)
+
+### 4.1. Arquitectura Frontend Ligera sin Dependencias
+
+La interfaz web **VisIA** (`ui/index.html`, `ui/styles.css`, `ui/app.js`) se desarrolló en **HTML5, CSS3 y JavaScript puro** (sin dependencias externas ni paso de compilación) y se sirve directamente desde FastAPI en `/` (`/ui/`). Esto permite desplegar API e interfaz en una sola URL del túnel, elimina problemas de CORS y asegura compatibilidad inmediata en laptops de estación y tablets de QA. Adicionalmente, `ui/tools/generar_demo.py` genera `ui/demo-data.js` con resultados precalculados reales del modelo sobre `pruebas/` para demostraciones sin servidor.
+
+### 4.2. Módulos Funcionales Implementados
+
+Las Figuras 6 a 8 muestran los módulos principales (las vistas *Historial* y *Modelo y servicio* están en el [Anexo E](#anexo-e-vistas-adicionales-de-la-interfaz-visia)). Módulos implementados en VisIA:
+
+- **Inicio de sesión real y salud del servicio:** Valida las credenciales directamente contra `GET /info` (HTTP Basic Auth), enviando la cabecera `X-VisIA-Client: web` para evitar ventanas emergentes nativas del navegador. Consulta `GET /health` cada 30 segundos mostrando un chip de estado en vivo (*Servicio en línea* / *Sin respuesta* / *Modo demo*).
+- **Vista *Inspeccionar*:** Carga de imágenes por arrastre, archivo, cámara del dispositivo o las 6 muestras de `pruebas/`. Las detecciones se dibujan sobre la foto en **SVG** con un color por clase: máscara, caja (sólida para `Defecto`, punteada para `Por revisar`) y etiqueta, cada una activable por separado, más zoom y visor del JSON de `/predict`.
+- **Humano en el bucle (*Revisión de QA*):** Ante piezas `Por revisar` (o para corregir cualquier veredicto), el inspector confirma con botones *Es defecto* / *Está OK*, registrando usuario y hora de revisión para futuros reentrenamientos.
+- **Vista *Historial* y exportación CSV:** Almacena hasta 120 inspecciones recientes en `localStorage` con miniaturas generadas en `<canvas>`, mostrando KPIs del turno (total, `%` con defecto, pendientes de confirmar y latencia media), gráfico de barras por tipo de defecto, filtros combinables (estación, fechas, defecto y veredicto), modal de detalle y exportación a CSV compatible con Excel (UTF-8 con BOM).
+- **Vistas *Estaciones* y *Modelo y servicio*:** Presenta la arquitectura multi-estación (`PC12` conectada; `PC08` y `PC10` planificadas bajo el mismo contrato `/predict` con desambiguación de `desfase`), estado en tiempo real, comandos `curl` copiables, métricas oficiales, tabla de umbrales y limitaciones del prototipo.
+
+<p align="center">
+  <img src="docs/figuras/ui_login.png" alt="Pantalla de inicio de sesión de VisIA" width="380" />
+</p>
+
+*Figura 6: Pantalla de inicio de sesión de VisIA con validación Basic Auth real contra `GET /info`, indicador verde Servicio en línea y acceso al modo demo.*
+
+![Figura 7: Vista Inspeccionar de VisIA sobre IMG_2282.HEIC con veredicto Defecto](docs/figuras/ui_inspeccion_defecto.png)  
+*Figura 7: Vista Inspeccionar de VisIA sobre `IMG_2282.HEIC`: veredicto `Defecto` (`Mal inyectado`, `73.4%`, área `12,851 px`), máscara poligonal SVG superpuesta, controles de capa y opción de corrección de QA.*
+
+![Figura 8: Vista Inspeccionar sobre IMG_5316.HEIC con veredicto OK y JSON](docs/figuras/ui_inspeccion_ok_qa.png)  
+*Figura 8: Vista Inspeccionar sobre `IMG_5316.HEIC`: pieza aprobada `OK` (`100.0%`), opción humano-en-el-bucle (`Corregir`) y visor desplegado del contrato JSON en modo `c` devuelto por `POST /predict`.*
+
+---
+
+## 5. Arquitectura e Integración de las Tres Estaciones
+
+Las tres estaciones usan el mismo contrato `/predict`: cada una corre su propio modelo en un nodo *edge* junto a la cabina, y un servidor central de planta guarda historial, imágenes y versiones (Figura 9). **PC12** es la estación implementada; **PC08** y **PC10** se suman sin cambiar la interfaz ni la base de datos.
+
+![Figura 9: Arquitectura propuesta para las tres estaciones, servidor central de planta y ciclo MLOps](docs/figuras/fig09_arquitectura_3_estaciones.png)  
+*Figura 9: Arquitectura propuesta: tres estaciones con inferencia local, servidor central de planta y ciclo de mejora continua.*
+
+- **Inferencia en *edge*, no en la nube:** cada nodo responde en la LAN aunque falle internet (`331.5 ms` por pieza en CPU, [Tabla 14](#anexo-i-comparativa-de-resolución-y-selección-del-modelo)). Si el servidor central no responde, el nodo guarda los resultados en su registro local y los sincroniza después.
+- **Base de datos central (PostgreSQL):** una fila por inspección con estación, pieza, fecha, veredicto, estado, confianza, clases, ruta de la imagen, `model_sha256` y revisión de QA. Las imágenes van a un almacenamiento de archivos (**NAS** o **MinIO**) y la base guarda solo la ruta.
+- **Un mismo defecto en dos estaciones:** el desfase de cacha aparece en **PC10** (cachas remachadas) y **PC12** (cacha inyectada). Ambas usan la clase `desfase` y el campo `estacion` distingue el origen, así el historial compara la misma falla entre líneas.
+- **Interfaz única:** VisIA ya incluye el selector de estaciones y el historial filtrable por estación, fecha y defecto ([Sección 4](#4-interfaz-de-usuario-web-visia)).
+
+---
+
+## 6. Esquema de Implementación en Planta
+
+Proponemos una **cabina fija de inspección en la mesa de QA de PC12**: el inspector coloca la cacha recién inyectada en una cuna, presiona un pedal y ve el veredicto en un monitor en menos de un segundo (Figura 10).
+
+![Figura 10: Bosquejo de la cabina de inspección de PC12 (vista lateral) y su conexión con el servicio](docs/figuras/fig10_bosquejo_cabina_pc12.png)  
+*Figura 10: Bosquejo de la cabina de inspección de PC12 (vista lateral) y su conexión con el servicio.*
+
+**Tabla 3:** Operación de la cabina de inspección de PC12.
+
+| Dimensión | Operación propuesta |
+| :--- | :--- |
+| **Quién lo opera** | El inspector de QA de PC12; el supervisor de calidad revisa el historial desde la oficina. |
+| **Dónde** | Mesa de QA junto a la inyectora, donde hoy se revisan las cachas a mano. |
+| **Con qué dispositivo** | Cabina con cámara industrial, nodo *edge* con Docker y monitor o tablet a la altura de la vista. |
+| **Cómo se captura** | Cuna con tope fijo: la pieza siempre queda en la misma posición y escala. El pedal dispara la cámara con luz difusa y luz rasante. |
+| **Cómo se muestra el veredicto** | `OK` en verde, `Por revisar` en amarillo y `Defecto` en rojo, con la máscara sobre la foto. En `Por revisar` el inspector confirma con un toque. |
+| **Cómo se conecta** | Cámara por GigE al nodo *edge*; el nodo llama a `/predict` en local y envía el resultado al servidor central por la LAN. |
+
+- **Ergonomía y operación:** La boca frontal abierta permite entrar con la mano sin levantar la pieza; el pedal deja las dos manos libres; el monitor queda a la altura de la vista. La cabina opaca y el fondo negro mate eliminan las dos causas de error del análisis visual ([Sección 2.3](#23-análisis-visual-de-errores-error-analysis)): residuos sobre la mesa y marcas de bajo contraste sin luz rasante.
+- **Por qué cabina y no las alternativas:** Una app móvil sería más barata, pero repite el problema del demo: cada foto con distinta distancia, ángulo y luz. Una estación sobre banda exige cámaras más rápidas y sincronización con la línea, y en PC12 la inspección ya es pieza por pieza. La cabina da imágenes consistentes sin cambiar el flujo de trabajo.
+
+---
+
+## 7. Prácticas de MLOps
+
+### 7.1. CI/CD (Implementado)
+
+El repositorio incluye el workflow `.github/workflows/ci.yml` de GitHub Actions, que corre en cada `push` y `pull request`:
+
+1. **Linter:** `ruff` revisa errores de sintaxis y nombres no definidos.
+2. **Pruebas del contrato (`tests/test_api_contract.py`, 16 pruebas con el modelo real y las imágenes de `pruebas/`):** `/health` público; `/info` con `401` sin credenciales o con credenciales incorrectas y `200` con ellas; `/predict` con `401` y `400` en los casos de error; formato del contrato en las 6 imágenes; y dos casos de regresión con resultado conocido (`IMG_2754 → DEFECTO` por `mal_desbarbado`; `IMG_5316 → OK`).
+3. **Imagen Docker:** se construye, se levanta y se prueban `/health`, `/info` y `/predict` contra el contenedor.
+4. **Publicación:** en `main`, la imagen se sube a GitHub Container Registry etiquetada con el commit.
+
+**Despliegue sin tumbar el servicio (azul/verde):** La versión nueva se levanta en otro puerto junto a la actual, se verifica con `/health` y una predicción de prueba, y recién entonces el túnel (o el proxy) cambia de puerto; el contenedor anterior se apaga después. **Rollback:** volver a apuntar al contenedor anterior o levantar la etiqueta del commit anterior desde el registro.
+
+### 7.2. Versionado y Reproducibilidad
+
+- **Modelo (implementado):** cada respuesta de `/predict` y de `/info` incluye `model_sha256` (huella del archivo de pesos) y `build` (commit de la imagen Docker). Dado un veredicto, se sabe exactamente qué modelo lo produjo.
+- **Registro de predicciones (implementado):** cada inspección se guarda como una línea JSON en `logs/predicciones.jsonl` con fecha, usuario, estado, confianza, clases, latencia y versión del modelo.
+- **Datos (propuesto):** **DVC** versiona `dataset_yolo/`; el archivo `dataset_yolo.dvc` queda en Git y los datos en un remoto (NAS de planta).
+- **Registro de modelos (propuesto):** **MLflow** guarda cada entrenamiento con hiperparámetros, métricas, versión de datos de DVC y archivo ONNX; el *model registry* marca la versión de producción (*champion*).
+
+**Cadena de trazabilidad:** `veredicto → model_sha256 → versión en MLflow → corrida de entrenamiento → commit de Git y versión de datos de DVC`.
+
+### 7.3. Política de Reentrenamiento
+
+**Tabla 4:** Política de reentrenamiento, compuerta *champion/challenger* y monitoreo.
+
+| Componente | Política definida |
+| :--- | :--- |
+| **Disparador** | Lo que ocurra primero: (1) **300 imágenes nuevas confirmadas por QA**, con al menos 50 por clase; (2) degradación detectada por el monitoreo; (3) revisión trimestral obligatoria. |
+| **Datos** | QA confirma o corrige en VisIA las piezas `Por revisar` y los errores (humano en el bucle). Esas imágenes se etiquetan con polígonos y entran solo a `train` y `val`. Sin fuga de datos: división por machete físico y eliminación de duplicados por SHA-256, como en el EDA. |
+| **Compuerta de aceptación** | *Champion/challenger* sobre un **conjunto de prueba fijo y congelado**. El modelo nuevo reemplaza al de producción solo si: (a) la captura con umbral `0.12` no baja; (b) el FPR con rechazo automático (`0.35`) no sube más de `0.5` puntos; (c) ninguna clase pierde más de `2` puntos de `Mask mAP@50`; (d) la latencia P95 en CPU sigue bajo `500 ms`. Luego corre una semana en sombra. |
+| **Rollback** | La imagen Docker y el modelo anteriores siguen en el registro: volver atrás es cambiar la etiqueta del contenedor y marcar la versión anterior como *champion* en MLflow. |
+| **Monitoreo** | A partir del registro de predicciones: confianza por pieza, tasa de defecto por clase y turno, porcentaje de `Por revisar` y **tasa de desacuerdo de QA** (veces que QA corrige al modelo). |
+| **Señales de degradación** | (1) Desacuerdo de QA sobre `10%` en una semana. (2) `Por revisar` al doble de su línea base durante dos semanas. (3) Cambio en la distribución de confianzas frente a la semana de referencia (**prueba de Kolmogórov-Smirnov**). (4) Caída de nitidez o brillo de las imágenes (**varianza del Laplaciano**, como en el EDA): indica un problema de cámara o luz, no del modelo. |
+
+---
+
+## 8. Plan de Desarrollo a 6 Meses
+
+El plan lleva el demo a producción asistida en PC12 en cuatro meses, con tres compuertas de decisión (`G1` a `G3`), y usa los dos últimos para empezar **PC10** y **PC08** (Figura 12).
+
+![Figura 12: Hoja de ruta a 6 meses con compuertas G1 a G3](docs/figuras/fig12_hoja_ruta_6_meses.png)  
+*Figura 12: Hoja de ruta: demo → piloto en sombra → producción asistida, con compuertas G1 a G3.*
+
+**Tabla 5:** Fases y entregables del plan a 6 meses.
+
+| Mes | Entregables | Compuerta / criterio |
+| :---: | :--- | :--- |
+| **1** | Cabina instalada en PC12; protocolo de captura con cámara industrial; inicio de captura. | **G1:** 50 fotos de prueba con luz uniforme y la pieza siempre en la misma posición. |
+| **2** | Dataset v2 capturado en la cabina y etiquetado ([Sección 9](#9-datos-cuántas-imágenes-para-producción)); criterios de defecto escritos con QA de IMACASA. | Dataset v2 versionado en DVC y dividido por machete. |
+| **3** | Modelo v2 con imágenes de la cabina; umbrales recalibrados; base central, DVC, MLflow y monitoreo funcionando. | **G2:** el modelo v2 supera al v1 en el `test` fijo (compuerta de la [Sección 7](#7-prácticas-de-mlops)). |
+| **4** | Piloto en sombra: el modelo sugiere y QA decide, en al menos 500 piezas reales. | **G3:** captura `>= 90%` y rechazo automático de piezas buenas `<= 3%`. |
+| **5–6** | Producción asistida en PC12 (`OK` automático, `Por revisar` a QA, `Defecto` rechazado con muestreo de QA del `5%`). Cabinas y captura en PC10 y PC08. | Desacuerdo de QA estable bajo `10%`. |
+
+### 8.1. Hardware Recomendado por Estación
+
+**Tabla 6:** Hardware por estación. *Los rangos marcados como estimados no tienen cotización y deben confirmarse con proveedores locales.*
+
+| Componente | Recomendación | Rango de referencia |
+| :--- | :--- | :--- |
+| **Cámara** | Basler ace 2 `a2A2590-22gmPRO`: de área, 5 MP, obturador global, GigE [9] | `EUR 379` (lista del fabricante) |
+| **Lente** | Basler `C23-0824-5M`, 8 mm: campo de unos 25 cm a 40 cm de altura [10] | `USD 136` |
+| **Iluminación** | 2 barras LED difusas de 300 mm + 1 barra rasante a `15–20°` [11] | `USD 435–843` por barra |
+| **Cómputo *edge*** | Jetson Orin Nano Super (8 GB) [12], o mini PC x86 con CPU tipo i5 como el de las pruebas (`331.5 ms/pieza`) | `USD 249` (Jetson); mini PC: estimado `USD 500–800` |
+| **Cabina y cuna** | Perfil de aluminio, panel negro mate, cuna con tope y regla | Estimado `USD 200–400` |
+| **Pedal, monitor y red** | Pedal de disparo, monitor o tablet, switch con PoE | Estimado `USD 200–400` |
+
+> La cámara tiene un plazo de entrega de unas tres semanas, por eso su compra es lo primero del mes 1.
+
+### 8.2. Qué Necesitamos de IMACASA
+
+- **Acceso a la línea:** espacio, energía y red junto a la mesa de QA de PC12, y unas 2 horas diarias de captura en los meses 1 y 2.
+- **Piezas:** unos **1,650 machetes físicos** para el dataset v2 ([Tabla 8](#9-datos-cuántas-imágenes-para-producción)), incluidos los rechazos que hoy se apartan como chatarra.
+- **Validación de tolerancias:** criterios escritos de qué es defecto (tamaño mínimo de rebaba, desfase máximo en mm) y un responsable de QA que confirme las etiquetas dudosas.
+- **Infraestructura:** un servidor o máquina virtual en planta para la base de datos, las imágenes y MLflow.
+
+### 8.3. Siguientes Pasos del Modelo y la Infraestructura
+
+- **Reentrenar con imágenes de la cabina:** pasar de celular a cámara industrial es un cambio de dominio; el modelo v1 es punto de partida, no modelo final.
+- **Recorte de la cacha (ROI) o inferencia por mosaicos** para no perder resolución en rebabas finas.
+- **Aprendizaje activo:** priorizar el etiquetado de las piezas `Por revisar`, que son las que más enseñan al modelo.
+- **Segunda opinión con detección de anomalías** (`PatchCore` entrenado solo con piezas `OK`) para avisar de defectos fuera de las tres clases.
+- **Infraestructura *edge*:** Docker y ONNX Runtime en CPU x86 con al menos 4 núcleos y 8 GB de RAM; en Jetson, exportar a TensorRT. PostgreSQL, NAS/MinIO, DVC y MLflow corren en el servidor de planta; la nube no es necesaria.
+
+### 8.4. Riesgos y Mitigaciones
+
+**Tabla 7:** Riesgos principales del despliegue y sus mitigaciones.
+
+| Riesgo | Mitigación |
+| :--- | :--- |
+| **Pocas imágenes de `desfase` (22 hoy)** | Captura dirigida con piezas rechazadas y vista de perfil; mientras tanto, toda sospecha va a `Por revisar`. |
+| **Reflejos y cambios de luz** | Cabina opaca, luz controlada y monitoreo de brillo y nitidez por imagen. |
+| **Nuevos colores o modelos de cacha** | 100 fotos `OK` del producto nuevo antes de usarlo en producción; detector de anomalías como respaldo. |
+| **Desconfianza de los operadores** | Piloto en sombra antes de automatizar; `Por revisar` en lugar de rechazo directo; siempre se muestra la máscara. |
+| **Fuga de datos entre `train` y `test`** | División por machete, `test` congelado y eliminación de duplicados por hash. |
+| **Caída de internet o del túnel** | La inferencia corre en la LAN; el túnel solo sirve para supervisión remota. |
+| **Degradación silenciosa del modelo** | Desacuerdo de QA y deriva de confianzas con alertas semanales. |
+
+**Del demo al piloto y a producción:** El *demo* actual prueba el flujo completo con fotos de celular. El *piloto en sombra* (mes 4) usa la cabina en la línea real, pero QA sigue decidiendo: solo se mide. La *producción asistida* (meses 5–6) deja pasar sola la pieza `OK`, manda `Por revisar` a QA y rechaza `Defecto`, con QA revisando una muestra del `5%` para seguir midiendo.
+
+---
+
+## 9. Datos: ¿Cuántas Imágenes para Producción?
+
+Usamos dos referencias de la literatura. Para detección supervisada, **Ultralytics** recomienda al menos `1,500` imágenes y `10,000` instancias por clase para los mejores resultados [8]. Para detección de anomalías, **MVTec AD** entrena con `3,629` imágenes sin defecto en 15 categorías, unas `240` por categoría [7]. Ajustamos esas cifras a nuestro caso: la cabina fija reduce la variabilidad de posición, escala y luz frente a fotos de celular, así que apuntamos por debajo de la cifra genérica y la revisamos con la curva de aprendizaje de cada iteración.
+
+El tamaño de `test` se fija para que las métricas tengan un margen útil. Estimar una captura de `90%` con margen de `±5` puntos (`95%` de confianza) requiere:
+
+$$n = \frac{1.96^2 \cdot 0.9 \cdot 0.1}{0.05^2} \approx 140 \text{ imágenes con defecto por clase}$$
+
+Estimar un `FPR` de `2%` con margen de `±1.5` puntos requiere `n ≈ 335` imágenes `OK`. Hoy `test` tiene `48 OK` y entre `3` y `30` imágenes con defecto por clase: por eso las métricas actuales varían tanto.
+
+**Tabla 8:** Estimación de imágenes con defecto (o `OK`) para la versión de producción de PC12, convertida a machetes físicos.
+
+| Defecto | Hoy | Meta | Split | Machetes | Argumento |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Mal inyectado** *(abolladura, huellas, color, humedad, flujo)* | 187 | 950 | `70/15/15` | 475 | Alta variabilidad: cinco subtipos y tamaños de 2 mm a toda la cacha. Con `15%` en `test` quedan `143` imágenes (`±5` puntos). |
+| **Mal desbarbado** | 43 | 950 | `70/15/15` | 475 | Peor caso: defecto delgado en el borde y en cualquier posición. Mismo margen de `test`. |
+| **Desfase de cacha** | 22 | 400 | `70/15/15` | 200 | Posición fija (línea de unión del molde) y menor variabilidad, pero raro: se busca en los rechazos. `60` en `test` (`±7.6` puntos). Requiere vista de perfil. |
+| **`OK` (sin defecto)** | 321 | 1,000 | `30/35/35` | 500 | Cacha pura y con remaches, negra y roja, lisa y con rombos (unas 250 por variante, en línea con MVTec AD). Pocas en `train` (fondo) y `350` en `test` para medir el FPR (`±1.5` puntos). |
+| **Dimensiones** | — | 50 | — | 50 | Se queda con calibrador: el espesor no se ve en 2D. 50 fotos con regla calibran la escala `px → mm` de largo y ancho. |
+| **Pollera tapada, óxido en hoja** *(fase 2)* | 0 | 300 c/u | `70/15/15` | 150 c/u | Fuera del alcance del demo. Pollera: estado casi binario y posición fija; óxido: alta variación de forma y tamaño. |
+
+- **Conversión a machetes físicos:** En la cabina se toman 3 vistas por machete (cara A, cara B y perfil); un defecto suele verse bien en dos de ellas, así que contamos **2 imágenes útiles por machete**. Eso da unos **1,650 machetes** para las tres clases y las piezas `OK`, más **50** para calibrar la escala. A unos 20 segundos por machete, la captura toma cerca de **10 horas**, repartidas en los meses 1 y 2.
+- **División por machete, no por foto:** Todas las fotos de un machete van al mismo conjunto, para que el modelo no se evalúe con piezas que ya vio desde otro ángulo. El `test` se congela y es el que usa la compuerta de aceptación ([Sección 7](#7-prácticas-de-mlops)).
+
+---
+
+## 10. Conclusiones y Trabajo Futuro
+
+Se implementó y validó de extremo a extremo un sistema de inspección visual asistida por IA para la estación **PC12 (Inyectado)** de IMACASA, integrando curación de datos, segmentación de instancias con `YOLOv8s-seg` a `800 × 800 px` exportado a ONNX, API segura en FastAPI sobre Cloudflare Tunnel e interfaz web operativa (**VisIA**).
+
+- **Impacto de la calidad de datos:** La auditoría manual de piezas sanas (49 defectos rescatados) y la corrección geométrica del desajuste `EXIF=6` en las 150 imágenes `_jpeg.rf` fueron determinantes, elevando el `Box mAP@50` en validación de `0.088` a `0.673`.
+- **Viabilidad operativa en planta:** El esquema de doble umbral (`review_conf = 0.12` y `defect_conf = 0.35`) permite capturar el **82.1%** de los defectos en prueba manteniendo apenas **2.08%** de falsos rechazos automáticos, con latencia de **331.5 ms** en CPU estándar (`best_pc12_800.onnx`, paridad `100%` con GPU).
+- **Trabajo futuro:** El paso del demo a producción (cabina con luz controlada, dataset v2 con prioridad en `desfase`, base de datos central para PC08, PC10 y PC12, y ciclo MLOps) se detalla en las [Secciones 5 a 9](#5-arquitectura-e-integración-de-las-tres-estaciones).
+
+---
+
+## Referencias
+
+1. G. Jocher, A. Chaurasia, y J. Qiu, *"Ultralytics YOLOv8 Documentation,"* GitHub repository, 2023.
+2. J. Terven, D.-M. Córdova-Esparza, y J.-A. Romero-González, *"A Comprehensive Review of YOLO Architectures in Computer Vision,"* Machine Learning and Knowledge Extraction, vol. 5, no. 4, pp. 1680–1716, 2023.
+3. ONNX Runtime Developers, *"ONNX Runtime: Cross-platform, high performance ML inferencing and training accelerator,"* Microsoft, 2024.
+4. S. Ramírez, *"FastAPI: Modern, fast (high-performance) web framework for building APIs with Python,"* 2024.
+5. Cloudflare, *"Cloudflare Tunnel (`cloudflared`) Documentation,"* 2024.
+6. Roboflow, *"Roboflow Annotate & YOLOv8 Instance Segmentation Export Format,"* 2024.
+7. P. Bergmann, M. Fauser, D. Sattlegger y C. Steger, *"MVTec AD — A Comprehensive Real-World Dataset for Unsupervised Anomaly Detection,"* en Proc. IEEE/CVF CVPR, 2019, pp. 9592–9600.
+8. Ultralytics, *"Tips for Best Training Results,"* Ultralytics Docs, 2026. Disponible: https://docs.ultralytics.com/yolov5/tutorials/tips_for_best_training_results
+9. Basler AG, *"Basler ace 2 R a2A2590-22gmPRO,"* tienda en línea, 2026. Disponible: https://www.baslerweb.com/en/shop/a2A2590-22gmPRO
+10. Basler AG, *"Basler Lens C23-0824-5M f8mm,"* tienda en línea, 2026. Disponible: https://www.baslerweb.com/en-us/shop/basler-lens-c23-0824-5m-f8mm
+11. Edmund Optics, *"300mm, White, EuroBrite Linear Array"* y *"Smart Vision Lights 300mm White Configurable Bar Light,"* 2026. Disponible: https://www.edmundoptics.com
+12. NVIDIA, *"NVIDIA Unveils Its Most Affordable Generative AI Supercomputer,"* NVIDIA Blog, dic. 2024. Disponible: https://blogs.nvidia.com/blog/jetson-generative-ai-supercomputer/
+
+---
+
+## Anexo A. Guía de Reproducción
+
+Pasos para levantar el servicio desde cero a partir del repositorio.
+
+### Sin Docker (Windows PowerShell)
+
+```powershell
+git clone https://github.com/celestemendez007/IMACASA.git
+cd IMACASA
 python -m venv .venv
-
-# Windows (PowerShell):
-.venv\Scripts\Activate.ps1
-# Linux / macOS:
-source .venv/bin/activate
-
-# 2. Instalar dependencias
+.venv\Scripts\activate
 pip install -r requirements.txt
+$env:AUTH_USER="imacasa"; $env:AUTH_PASS="Camisas2026"
+uvicorn api:app --host 0.0.0.0 --port 8000
+# en otra terminal:
+cloudflared tunnel --url http://localhost:8000
 ```
+
+### Con Docker
+
+```bash
+docker build -t imacasa-pc12:1.0.0 .
+docker run -d --name imacasa-pc12 -p 8000:8000 -e AUTH_USER=imacasa -e AUTH_PASS=Camisas2026 imacasa-pc12:1.0.0
+cloudflared tunnel --url http://localhost:8000
+```
+
+### Pruebas del contrato (las mismas que corre GitHub Actions)
+
+```bash
+pip install pytest httpx
+pytest -q tests/
+```
+
+### Verificación con `curl` (`$URL` es la dirección del túnel)
+
+```bash
+curl -i $URL/health
+curl -i $URL/info                                                      # 401 sin credenciales
+curl -i -u imacasa:Camisas2026 $URL/info                               # 200
+curl -i -u imacasa:Camisas2026 -F "file=@pruebas/IMG_2754.jpeg" $URL/predict
+```
+
+La interfaz VisIA queda disponible en `$URL/ui`.
 
 ---
 
-## 2. Clases del modelo y umbrales recomendados (VisIA)
+## Anexo B. Ejemplo de Respuesta del Contrato
 
-La clase `OK` **no** es una clase predicha por el modelo: una pieza se clasifica como `OK` cuando no existen detecciones por encima del umbral `review_conf` después del filtro de área mínima.
+Respuesta de `POST /predict` para `pruebas/IMG_2754.jpeg`. Los valores corresponden a la prueba sobre el túnel del 1 de diciembre de 2026 expresados en el formato final; el polígono y la huella del modelo se recortan por espacio.
 
-| ID | Nombre de clase | Descripción visual | `review_conf` | `defect_conf` | `min_mask_area_px` |
-|---:|---|---|---:|---:|---:|
-| `0` | `mal_desbarbado` | Rebabas, exceso de plástico o coladas sobresaliendo en bordes o unión con la hoja. | `0.12` | `0.35` | `150` |
-| `1` | `abolladura_mal_inyectado` | Abolladuras, rechupes, marcas de flujo o plástico derretido/dañado junto al remache. | `0.12` | `0.35` | `150` |
-| `2` | `desfase` | Separación o escalón visible entre las dos mitades de la cacha. | `0.12` | `0.35` | `150` |
-
-### Lógica de los 3 estados de VisIA
-
-1. **`Defecto`**: al menos una detección válida (`area_px >= 150`) con `confianza >= 0.35` *(en `test` tiene solo **2.08% FPR**; si se requiere **0.00% FPR** automático, subir `defect_conf` a `0.45`)*.
-2. **`Por revisar`**: ninguna detección llega a `0.35`, pero existe al menos una en `[0.12, 0.35)` *(permite capturar hasta **82.1%** de los defectos enviando solo 12.5% de piezas `OK` a revisión visual rápida)*.
-3. **`OK`**: ninguna detección supera `0.12` (o las máscaras detectadas fueron menores a `150 px` y se descartaron como ruido).
-
----
-
-## 3. Cómo usar `inference_service.py`
-
-### Opción A — Integrarlo en tu propia app FastAPI (recomendado)
-
-```python
-from fastapi import FastAPI
-from inference_service import (
-    InferenceConfig,
-    PC12InspectionService,
-    create_inspection_router,
-)
-
-app = FastAPI(title="VisIA Backend")
-
-# Usa por defecto weights/best_pc12_800.onnx, imgsz=800, review_conf=0.12, defect_conf=0.35, min_mask_area_px=150
-pc12_service = PC12InspectionService(InferenceConfig())
-
-# Monta GET /api/v1/pc12/health y POST /api/v1/pc12/inspect
-app.include_router(create_inspection_router(pc12_service, prefix="/api/v1/pc12"))
-```
-
-### Opción B — Uso directo en Python (sin FastAPI)
-
-```python
-from inference_service import PC12InspectionService
-
-service = PC12InspectionService()  # carga weights/best_pc12_800.onnx automáticamente
-resultado = service.inspect_file("foto_mango.jpg")  # o service.inspect_bytes(raw_bytes) / service.inspect_bgr(frame)
-print(resultado.model_dump_json(indent=2))
-```
-
-### Opción C — Levantarlo de inmediato con Uvicorn
-
-```bash
-uvicorn inference_service:app --host 0.0.0.0 --port 8000
-```
-
-Variables de entorno opcionales: `PC12_MODEL_PATH` (defecto `weights/best_pc12_800.onnx`), `PC12_IMGSZ` (defecto `800`), `PC12_DEVICE` (`""` auto, `"cpu"` o `"0"`).
-
-**Prueba con `curl`:**
-```bash
-curl -X GET http://localhost:8000/api/v1/pc12/health
-curl -X POST http://localhost:8000/api/v1/pc12/inspect -F "file=@ruta/a/foto.jpg"
-```
-
-**Ejemplo de respuesta JSON (`InspectionResult`):**
 ```json
 {
-  "veredicto": "Defecto",
-  "tipo_defecto": "abolladura_mal_inyectado",
-  "confianza": 0.7812,
-  "latencia_ms": 318.4,
-  "imagen_ancho": 3024,
-  "imagen_alto": 4032,
-  "mascaras_descartadas_por_area": 0,
-  "detecciones": [
+  "verdict": "DEFECTO",
+  "confidence": 0.4392,
+  "mode": "c",
+  "detections": [
     {
-      "clase": "abolladura_mal_inyectado",
-      "estado": "Defecto",
-      "confianza": 0.7812,
-      "area_px": 23472,
-      "bbox": { "x1": 1410.5, "y1": 2105.0, "x2": 1612.2, "y2": 2318.8 },
-      "poligono": [[1450.0, 2110.5], [1595.0, 2130.0], [1602.0, 2295.0]]
+      "bbox": [1165.6, 1846.7, 92.2, 83.8],
+      "score": 0.4392,
+      "label": "mal_desbarbado",
+      "status": "DEFECTO",
+      "area_px": 6757,
+      "polygon": [[1166.0, 1847.0], [1166.0, 1896.0], "..."]
     }
-  ]
+  ],
+  "image_size": [3024, 4032],
+  "inference_ms": 258.8,
+  "status": "DEFECTO",
+  "primary_label": "mal_desbarbado",
+  "station": "PC12",
+  "model": "best_pc12_800.onnx",
+  "model_sha256": "...",
+  "build": "..."
 }
 ```
 
-> **Nota para la UI:** las coordenadas de `bbox` y `poligono` están en **píxeles absolutos** respecto a `(imagen_ancho, imagen_alto)` ya orientados (el servicio corrige automáticamente EXIF en fotos tomadas con celular).
+**Tabla 9:** Campos de la respuesta de `/predict`.
+
+| Campo | Significado |
+| :--- | :--- |
+| `verdict` | `OK` o `DEFECTO`. Una pieza *Por revisar* se reporta como `DEFECTO` para no dejar pasar piezas dudosas. |
+| `confidence` | Confianza del veredicto (`0` a `1`). |
+| `mode` | Alcance declarado: `c` (detección, clasificación y localización). |
+| `detections` | Una entrada por defecto: caja `[x, y, ancho, alto]` en píxeles de la imagen original, confianza y clase. |
+| `image_size` | `[ancho, alto]` de la imagen recibida. |
+| `inference_ms` | Tiempo de inferencia en milisegundos. |
+| `status` | Estado de tres niveles: `OK`, `POR_REVISAR` o `DEFECTO` (campo adicional). |
+| `model_sha256` | Huella del archivo de pesos, para saber qué modelo dio el resultado (campo adicional). |
 
 ---
 
-## 4. Resumen de métricas del modelo `best_pc12_800`
+## Anexo C. Estructura del Repositorio
 
-Entrenado con `YOLOv8s-seg` (`imgsz=800`, 120 épocas con `patience=30`, aumentación segura sin distorsión geométrica: `perspective=0.0`, `shear=0.0`) sobre **571 imágenes limpias** (396 `train` / 88 `val` / 87 `test`).
+```text
+IMACASA/
+  api.py                     # API del contrato: /health, /info, /predict, /ui
+  inference_service.py       # carga del modelo ONNX, pre y postproceso
+  split_dataset.py           # división 70/15/15 por machete
+  train_yolo.py              # entrenamiento YOLOv8s-seg
+  evaluar_modelo.py          # métricas y reportes de evaluación
+  evaluacion_reporte_*.json  # resultados de val y test
+  weights/                   # best_pc12_800.onnx y .pt
+  pruebas/                   # imágenes para la demo en vivo
+  ui/                        # interfaz VisIA (HTML, CSS, JS)
+  docs/figuras/              # diagramas, gráficas y capturas embebidas en README.md
+  tests/                     # pruebas del contrato (pytest)
+  .github/workflows/ci.yml   # integración continua
+  Dockerfile                 # imagen del servicio
+  README*.md                 # documentación técnica completa, pipeline y UI
+```
 
-| Split | Box mAP@50 | Box mAP@50-95 | Mask mAP@50 | Mask mAP@50-95 | Precisión (Box / Mask) | Latencia GPU (RTX 3050 Ti) | Latencia CPU (ONNX i5) |
-| :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
-| **VAL** (88 imgs) | **0.673** | 0.371 | **0.647** | 0.365 | 0.884 / 0.859 | 35.2 ms | — |
-| **TEST** (87 imgs) | **0.425** | 0.191 | **0.402** | 0.216 | 0.634 / 0.634 | 39.5 ms | **331.5 ms** (~3 FPS) |
+---
 
-### Comportamiento por umbral en `TEST` (`48 OK` + `39 defecto`, `min_mask_area=150 px`)
+## Anexo D. Validación Inicial del Router Base sobre el Túnel
 
-| Umbral (`conf`) | FPR sobre `OK` | FNR sobre defectos | Captura de defectos |
+Las Figuras 13 y 14 muestran las respuestas reales obtenidas a través de Cloudflare Tunnel (`Server: cloudflare`) durante la validación directa del *router* base de `inference_service.py` (`/health` autenticado y `/inspect`), previo a envolverlo bajo el contrato unificado de `api.py` (`/health` público, `/info` y `/predict`). Se verificó autenticación (`200 OK` vs. `401 Unauthorized`), manejo defensivo de errores (`400 Bad Request`) e inferencia en tiempo real devolviendo veredictos, áreas de máscara y polígonos completos en `258–273 ms`.
+
+| (a) `200 OK` autenticado con configuración de `best_pc12_800.onnx` y bloqueo `401 Unauthorized` sin credenciales | (b) Rechazo `401` con credenciales inválidas (`usuario:123456`) y manejo `400` ante `.HEIC` sin códec (resuelto con `pillow-heif`) |
+| :---: | :---: |
+| ![Validación 200 OK y 401](docs/figuras/tunel_1_health_auth.jpg) | ![Rechazo 401 y manejo 400](docs/figuras/tunel_2_errores_400_401.jpg) |
+
+*Figura 13: Validación de seguridad HTTP Basic Auth y manejo de errores sobre Cloudflare Tunnel.*
+
+| (a) `IMG_2754.jpeg → Defecto` (`mal_desbarbado`, conf. `0.4392`, `area_px=6757`, latencia `258.8 ms`) | (b) `IMG_2677.jpeg →` 2 regiones: `Defecto` (`0.4608`) y `Por revisar` (`0.2403`) en `abolladura_mal_inyectado` (`272.9 ms`) |
+| :---: | :---: |
+| ![Inferencia IMG_2754.jpeg](docs/figuras/tunel_3_inspect_desbarbado.jpg) | ![Inferencia IMG_2677.jpeg](docs/figuras/tunel_4_inspect_abolladura.jpg) |
+
+*Figura 14: Inferencia real a través del túnel público devolviendo veredicto, confianza, latencia, caja delimitadora y polígono.*
+
+---
+
+## Anexo E. Vistas Adicionales de la Interfaz VisIA
+
+![Figura 15: Vista Historial de VisIA](docs/figuras/ui_historial.png)  
+*Figura 15: Vista Historial de VisIA: KPIs del turno (inspecciones, `%` con defecto, latencia media), distribución por tipo de defecto, filtros combinables, registro con miniaturas y exportación CSV.*
+
+![Figura 16: Vista Modelo y servicio de VisIA](docs/figuras/ui_modelo_servicio.png)  
+*Figura 16: Vista Modelo y servicio de VisIA: contrato de la API con comandos `curl` copiables, tabla de métricas oficiales, calibración de umbrales y limitaciones conocidas del prototipo.*
+
+---
+
+## Anexo F. Construcción del Dataset: Adquisición, Curación y EDA
+
+El sistema de inspección visual para la estación **PC12 (Inyectado)** se construyó a partir de fotografías reales tomadas en planta sobre mangos de machetes IMACASA, abarcando tanto **mangos inyectados puros** como **mangos inyectados con remaches metálicos** (con textura grabada en rombos y acabados lisos, en colores negro y rojo).
+
+### F.1. Inventario Inicial y Conversión Segura de `.HEIC` a `.JPG`
+
+El conjunto bruto almacenado en la carpeta original `Inyección/` contaba con **572 archivos**, organizados en fotografías sueltas en la raíz (inicialmente asumidas como piezas buenas) y cuatro subcarpetas (`Buenos`, `Abolladura`, `Desfase` y `Mal desbarbado`). De esas 572 imágenes, **363 estaban en formato `.HEIC`** (formato nativo de iPhone), **208 en `.jpeg`** y **1 en `.jpg`**.
+
+Para estandarizar el dataset sin alterar ni borrar los archivos originales, se desarrolló `convertir_heic_a_jpg.py` (`Pillow 13.0` y `pillow-heif 1.9`), generando una copia paralela en `Inyeccion_JPG/`:
+- Todas las fotos `.HEIC` se convirtieron a `.jpg` (calidad 95, espacio `RGB`, conservando perfil ICC) aplicando `ImageOps.exif_transpose()` para hornear la orientación EXIF directamente en la matriz de píxeles.
+- Las 209 imágenes que ya eran `.jpg`/`.jpeg` se copiaron íntegramente mediante `shutil.copy2()`.
+
+**Tabla 10:** Inventario inicial del dataset bruto y resultado de la conversión segura a `Inyeccion_JPG/` (0 errores).
+
+| Carpeta Inicial (`Inyección/`) | `.HEIC` convertidas | `.jpg`/`.jpeg` copiadas | Total Inicial |
 | :--- | ---: | ---: | ---: |
-| `>= 0.12` (`review_conf`) | 6/48 (`12.50%`) | **7/39 (`17.95%`)** | **82.1%** |
-| `>= 0.25` (referencia) | 4/48 (`8.33%`) | 13/39 (`33.33%`) | 66.7% |
-| `>= 0.35` (`defect_conf`) | **1/48 (`2.08%`)** | 15/39 (`38.46%`) | 61.5% |
-| `>= 0.45` (estricto) | **0/48 (`0.00%`)** | 21/39 (`53.85%`) | 46.2% |
+| `(raíz)` *(presuntamente buenas)* | 245 | 74 | **319** |
+| `Buenos` | 50 | 0 | **50** |
+| `Abolladura` | 44 | 112 | **156** |
+| `Mal desbarbado` | 8 | 23 | **31** |
+| `Desfase` | 16 | 0 | **16** |
+| **TOTAL** | **363** | **209** | **572** |
 
-Para detalles del pipeline completo de preparación, split y reentrenamiento, consulta [README_PIPELINE.md](README_PIPELINE.md).
+### F.2. Auditoría de Falsos Negativos en Raíz y `Buenos`
+
+Durante la inspección preliminar se observaron mangos defectuosos mezclados dentro de la raíz. Entrenar un detector con defectos etiquetados como piezas sanas degrada gravemente la sensibilidad del modelo, por lo que se implementó un flujo de auditoría (`auditar_buenos.py`) evaluando las **369 fotos** de `(raíz)` y `Buenos` **una imagen por llamada** para evitar dilución de atención:
+
+1. **Preselección automática:** El script detectó **83 imágenes sospechosas** (69 en raíz y 14 dentro de `Buenos`) y generó la hoja de contacto `sospechosas_grid.jpg` junto a un plan editable (`plan_limpieza.csv`), sin mover ningún archivo automáticamente.
+2. **Confirmación humana:** Tras revisar visualmente las 83 miniaturas (ejemplos en la Figura 17), el equipo confirmó **49 defectos reales mal clasificados** y mantuvo **34 piezas como buenas** (`CONSERVAR`, por ejemplo mangos rojos sanos como `IMG_5412`):
+   - **38 fotos movidas a `Abolladura`** (remaches con plástico derretido o deformaciones en el mango, p. ej. `IMG_2278`).
+   - **10 fotos movidas a `Mal desbarbado`** (coladas y rebabas grandes proyectadas hacia la hoja, p. ej. `IMG_2869`).
+   - **1 foto movida a `Desfase`** (escalón visible entre mitades de la cacha, `IMG_5266`).
+3. **Consolidación:** Con `aplicar_limpieza.py --aplicar` (con registro reversible) se ejecutaron los 49 movimientos y se movieron las **279 imágenes `OK`** restantes de la raíz hacia `Inyeccion_JPG/Buenos/`, dejando cero archivos sueltos.
+
+| (a) `IMG_2278 → Abolladura` (remache dañado) | (b) `IMG_2869 → Mal desbarbado` (colada) | (c) `IMG_5266 → Desfase` (escalón) | (d) `IMG_5412 → OK` conservado |
+| :---: | :---: | :---: | :---: |
+| ![IMG_2278 Abolladura](docs/figuras/muestra_abolladura_2278.jpg) | ![IMG_2869 Mal desbarbado](docs/figuras/muestra_desbarbado_2869.jpg) | ![IMG_5266 Desfase](docs/figuras/muestra_desfase_5266.jpg) | ![IMG_5412 OK](docs/figuras/muestra_ok_5412.jpg) |
+
+*Figura 17: Muestras reales auditadas en la Sección F.2: tres defectos rescatados desde la carpeta raíz y un mango rojo sano confirmado como `OK`.*
+
+### F.3. Análisis Exploratorio de Datos (EDA) y Limpieza Final
+
+Mediante `eda_limpieza.py` se auditaron resoluciones, orientaciones, duplicados exactos y nitidez sobre todo el conjunto:
+
+- **Duplicados exactos (SHA-256):** Se identificó exactamente **1 par duplicado** dentro de `Buenos` (`Buenos/IMG_2191(1).jpg` idéntica bit a bit a `Buenos/IMG_2191.jpg`) y 0 duplicados cruzados entre carpetas. Se eliminó la copia redundante, quedando **571 imágenes únicas**.
+- **Resoluciones y sesgo de orientación:** El `100%` de las imágenes corresponden a 12 MP (`3024 × 4032 px` vertical o `4032 × 3024 px` horizontal). Sin embargo, el EDA reveló un fuerte sesgo de formato: `Mal desbarbado` tenía **100.0% de fotos verticales** (`31/31` antes de la limpieza) y `Abolladura` **85.9% verticales** (`134/156`), frente a `60%–64%` vertical en piezas sanas. Para mitigar este sesgo se aplicó *letterboxing*, `mosaic=1.0` y `fliplr=0.5` durante el entrenamiento.
+- **Nitidez (Varianza del Laplaciano normalizada a 1024 px):** Mediana global de `946.5` (percentil 5 en `297.1`). Únicamente 3 fotografías quedaron por debajo del umbral estricto `< 100.0` (`IMG_5411.jpg`: `58.0`, `Abolladura/IMG_2844.jpeg`: `72.9` y `Desfase/IMG_2263.jpg`: `94.0`), mostradas en la Figura 18.
+
+| (a) `IMG_5411.jpg` (`Var = 58.0`, trepidación por movimiento) | (b) `IMG_2844.jpeg` (`Var = 72.9`, fondo desenfocado) | (c) `IMG_2263.jpg` (`Var = 94.0`, plano cerrado de desfase) |
+| :---: | :---: | :---: |
+| ![IMG_5411 nitidez](docs/figuras/eda_nitidez_5411.jpg) | ![IMG_2844 nitidez](docs/figuras/eda_nitidez_2844.jpg) | ![IMG_2263 nitidez](docs/figuras/eda_nitidez_2263.jpg) |
+
+*Figura 18: Las únicas 3 imágenes del dataset con Varianza del Laplaciano `< 100.0` detectadas durante el EDA.*
+
+**Tabla 11:** Conteo final de imágenes por carpeta tras la limpieza confirmada y eliminación del duplicado exacto.
+
+| Carpeta Limpia (`Inyeccion_JPG/`) | Imágenes | Destino en Preparación de Etiquetado (Fase 2) |
+| :--- | ---: | :--- |
+| `Buenos` *(piezas sanas `OK`)* | **319** | `para_etiquetar/background_ok/` (con 319 archivos `.txt` vacíos de 0 bytes) |
+| `Abolladura` *(mal inyectado / remache dañado)* | **194** | Subido a Roboflow (`defectos_a_etiquetar/Abolladura/`) |
+| `Mal desbarbado` *(rebabas / coladas)* | **41** | Subido a Roboflow (`defectos_a_etiquetar/Mal desbarbado/`) |
+| `Desfase` *(escalón entre mitades de cacha)* | **17** | Subido a Roboflow (`defectos_a_etiquetar/Desfase/`) |
+| **TOTAL DATASET LIMPIO** | **571** | **252 defectos a segmentar + 319 background `OK`** |
+
+---
+
+## Anexo G. Segmentación en Roboflow, Descarga de Coordenadas y Corrección EXIF
+
+### G.1. Estrategia de Etiquetado por Polígonos en Roboflow
+
+Previamente se realizó una prueba piloto de auto-etiquetado local con `YOLO-World` (`yolov8s-worldv2.pt`) + `MobileSAM` (`--limit 3` por clase). El experimento demostró que los detectores *open-vocabulary* genéricos no captan defectos superficiales sutiles sobre plástico negro (`0/3` en `Abolladura`, `0/3` en `Mal desbarbado`, y en `Desfase` encerraban el mango entero o la mano del operario). Por rigor técnico se descartó el auto-etiquetado ruidoso y se procedió al **etiquetado manual asistido en Roboflow**.
+
+El etiquetado se realizó en el proyecto privado `machete-handle-defect-inspection` (v1, Figura 19) bajo cuatro reglas estrictas:
+
+1. **Exclusivamente las 252 imágenes defectuosas se subieron a Roboflow:** La clase `OK` **no** se etiqueta en YOLOv8; las 319 fotos sanas se incorporaron posteriormente como imágenes *background* con archivo `.txt` vacío para reducir falsos positivos sin generar ruido semántico.
+2. **Polígonos solo sobre el defecto:** Con la herramienta de polígonos (*Polygon / Smart Polygon*) se delineó únicamente la región exacta del defecto (la rebaba sobresaliente, el cráter/plástico derretido o la línea escalonada de desfase), **nunca sobre el mango completo**.
+3. **Sin preprocesamiento ni aumentación en Roboflow:** Al exportar la versión v1 se desactivaron todas las aumentaciones (*No image augmentation techniques were applied*) para garantizar que toda aumentación ocurriera únicamente *on-the-fly* dentro de `train` después del split.
+4. **Mapeo de clases:** Las etiquetas anotadas en Roboflow (`burr`, `dent`, `seam_misalignment`) se mapearon al esquema oficial del repositorio: `0: mal_desbarbado`, `1: abolladura_mal_inyectado` y `2: desfase`.
+
+![Figura 19: Anotación de segmentación en Roboflow sobre IMG_5374.jpg](docs/figuras/roboflow_poligono.png)  
+*Figura 19: Anotación de segmentación en Roboflow sobre `IMG_5374.jpg`: polígono de clase `dent` trazado exclusivamente sobre la abolladura en la base del mango (sin encerrar la pieza completa).*
+
+### G.2. Formato y Descarga de Coordenadas (`YOLOv8 Segmentation`)
+
+Las anotaciones se descargaron en formato **YOLOv8 Segmentation** (`machete-handle-defect-inspection-v1-yolov8.zip`) [6]. Cada imagen posee un archivo `.txt` homónimo donde cada línea describe una instancia de defecto mediante su identificador de clase seguido de la lista de vértices normalizados en `[0, 1]` (`x_i = X_i / W`, `y_i = Y_i / H`):
+
+```text
+<class_id> <x1> <y1> <x2> <y2> <x3> <y3> ... <xn> <yn>
+
+# Ejemplo real (IMG_2207, clase 1: abolladura_mal_inyectado, 23 vertices):
+1 0.441468 0.582093 0.435185 0.613095 0.430886 0.643105 0.425265 0.657490 ...
+```
+
+El paquete exportado reunió **332 polígonos válidos** (cero cajas simples, promedio de **17.1 vértices por polígono**, mínimo 4 y máximo 106) distribuidos en 250 imágenes con defecto y 2 archivos vacíos que pasaron al bloque `OK` (totalizando **321 imágenes `OK`** y **250 con polígonos**).
+
+### G.3. Diagnóstico y Corrección Crítica de Orientación EXIF y Etiqueta `IMG_2292`
+
+Al ejecutar el primer entrenamiento piloto se detectaron y resolvieron dos hallazgos críticos de calidad de datos:
+
+- **Hallazgo 1 — Desajuste `EXIF=6` en las 150 imágenes `_jpeg.rf` (60% de los defectos):** El primer entrenamiento se detuvo en la época 26 con `Box mAP@50 = 0.088`. Al inspeccionar `val_batch0_labels.jpg` se observó que los polígonos de las imágenes `_jpg.rf` (convertidas desde `.HEIC`) caían exactos, pero **todos los polígonos de las 150 imágenes `_jpeg.rf` aparecían desplazados sobre la mesa metálica**. La causa raíz fue que las `.jpeg` originales guardaban píxeles en `4032 × 3024` con metadato `EXIF Orientation = 6` (rotar `90°` horario); Roboflow renderizó y anotó en vertical (`3024 × 4032`), pero al exportar sin *Auto-Orient* eliminó el tag EXIF sin rotar físicamente la imagen. Al aplicar la rotación de **`90°` en sentido horario** (`ROTATE_270` en Pillow) a las 150 imágenes `_jpeg.rf` y regenerar cachés, todos los polígonos quedaron alineados al milímetro (Figura 20), disparando el `mAP@50` de **`0.088` a `0.673`**.
+- **Hallazgo 2 — Corrección de etiqueta cruzada (`IMG_2292`):** El análisis visual de errores en `test` reveló que el modelo segmentó el remache derretido de `IMG_2292` con `IoU ≈ 98%` y confianza `0.78` como `abolladura_mal_inyectado`, mientras que el *ground truth* estaba marcado erróneamente como `desfase` (clase `2`). Se corrigió de `2` a `1` en `dataset_yolo/labels/test/` antes de la comparativa final.
+
+![Figura 20: Diagnóstico geométrico EXIF antes y después](docs/figuras/diagnostico_exif_antes_despues.jpg)  
+*Figura 20: Diagnóstico geométrico EXIF sobre imágenes `_jpeg.rf`: en la fila superior (**Antes**, rojo) los polígonos flotan desplazados sobre la mesa metálica por pérdida del tag `EXIF=6`; en la fila inferior (**Después**, verde) la rotación `90°` horario alinea con precisión exacta todos los polígonos sobre las abolladuras.*
+
+---
+
+## Anexo H. División del Dataset y Entrenamiento
+
+### H.1. División Estratificada 70 / 15 / 15 (`split_dataset.py`)
+
+Las 252 fotos anotadas de Roboflow se unificaron y fusionaron con las 319 imágenes `background_ok`, ejecutando posteriormente `split_dataset.py` (`seed=42`) para obtener una división estratificada `70% / 15% / 15%` con cero solapamiento entre conjuntos y priorizando la representación de la clase minoritaria (`desfase`). Dos de las 252 fotos anotadas no conservaron un polígono válido tras la exportación y quedaron como fondo `OK`; por eso la Tabla 12 cuenta 250 imágenes con defecto y 321 `OK` (el total sigue siendo 571):
+
+**Tabla 12:** Distribución final estratificada del dataset `dataset_yolo/` (332 polígonos y 321 imágenes *background* `OK`).
+
+| Split | Total (%) | `OK` (bg) | Con defecto | `mal_desbarbado` *(imgs / inst.)* | `abolladura` *(imgs / inst.)* | `desfase` *(imgs / inst.)* | Polígonos |
+| :--- | :---: | ---: | ---: | :---: | :---: | :---: | ---: |
+| **Train** | `396 (69.4%)` | 224 | 172 | `29 / 62` | `128 / 151` | `15 / 15` | 228 |
+| **Val** | `88 (15.4%)` | 49 | 39 | `7 / 18` | `29 / 30` | `4 / 5` | 53 |
+| **Test** | `87 (15.2%)` | 48 | 39 | `7 / 15` | `30 / 33` | `3 / 3` | 51 |
+| **TOTAL** | **`571 (100%)`** | **321** | **250** | **`43 / 95`** | **`187 / 214`** | **`22 / 23`** | **332** |
+
+### H.2. Entrenamiento en GPU Local (`train_yolo.py`) y Exportación ONNX
+
+El entrenamiento se ejecutó localmente sobre una **NVIDIA GeForce RTX 3050 Ti Laptop GPU (4 GB VRAM)** con PyTorch `2.6.0+cu124`. Toda la aumentación de datos se aplicó exclusivamente *on-the-fly* sobre `train`, prohibiendo deformaciones geométricas (`perspective=0.0`, `shear=0.0`) para no distorsionar la silueta del mango ni el escalón de desfase:
+
+**Tabla 13:** Resumen de configuración de entrenamiento y exportación del modelo final `YOLOv8s-seg 800`.
+
+| Hiperparámetro | Configuración Aplicada (`pc12_inyeccion_yolov8s_seg_800`) |
+| :--- | :--- |
+| **Resolución y Batch** | `imgsz=800`, `batch=4`, `workers=2`, pico de memoria `2.1 GB VRAM`, `amp=True`, `retina_masks=True` |
+| **Optimizador y Épocas** | `AdamW` (`lr0=0.001429`, `weight_decay=0.0005`), `epochs=120`, `patience=30` (EarlyStopping en época **104**; mejor checkpoint en época **74**) |
+| **Aumentación Segura (solo Train)** | `mosaic=1.0`, `scale=0.5`, `fliplr=0.5`, `degrees=5.0`, `hsv_v=0.15`, `hsv_s=0.30`, `close_mosaic=15`, **`perspective=0.0`**, **`shear=0.0`** |
+| **Exportación a Producción** | `format="onnx"`, `imgsz=800`, `opset=12`, `simplify=True` (`onnxslim`) → `weights/best_pc12_800.onnx` (`45.27 MB`) |
+
+![Figura 21: Evolución de pérdidas y métricas de validación durante 104 épocas](docs/figuras/results.png)  
+*Figura 21: Evolución de pérdidas (`box_loss`, `seg_loss`, `cls_loss`) y métricas de validación durante las 104 épocas de entrenamiento de `YOLOv8s-seg` a `800 × 800 px` (pico óptimo en época 74).*
+
+| (a) Etiquetas reales (*Ground Truth*) tras fix EXIF | (b) Predicciones del modelo `best_pc12_800` |
+| :---: | :---: |
+| ![Ground Truth lote val](docs/figuras/val_batch0_labels.jpg) | ![Predicciones lote val](docs/figuras/val_batch0_pred.jpg) |
+
+*Figura 22: Comparación cualitativa entre el ground truth y las máscaras predichas por `YOLOv8s-seg 800` sobre el lote de validación.*
+
+---
+
+## Anexo I. Comparativa de Resolución y Selección del Modelo
+
+### I.1. Comparativa Experimental: `640×640` vs. `800×800`
+
+Mediante `evaluar_modelo.py` se compararon en igualdad de condiciones (`conf=0.25`, `min_mask_area=150 px`) el modelo entrenado a `640 × 640 px` (`v2`) y el modelo entrenado a `800 × 800 px` sobre `val` (88 fotos) y `test` corregido (87 fotos), tanto en GPU (`best.pt`) como en CPU (`best.onnx`):
+
+**Tabla 14:** Comparativa directa de rendimiento (`conf=0.25`, `min_mask_area=150 px`) entre `640` y `800`. En `test`, `best.onnx` (CPU) replicó con `100%` de paridad exacta los resultados de `best.pt` (GPU).
+
+| Split / Modelo | Box mAP50 | Box 50–95 | Mask mAP50 | Mask 50–95 | Prec. B / M | FPR `OK` | FNR def. | Latencia GPU / CPU |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| VAL `v2 (640)` | `0.585` | `0.336` | `0.521` | `0.320` | `0.696 / 0.642` | `6.12% (3/49)` | `20.51% (8/39)` | `34.4 / — ms` |
+| **VAL `800` (Elegido)** | **`0.673`** | **`0.371`** | **`0.647`** | **`0.365`** | **`0.884 / 0.859`** | **`4.08% (2/49)`** | `20.51% (8/39)` | `35.2 / — ms` |
+| TEST `v2 (640)` | `0.333` | `0.181` | `0.315` | `0.162` | `0.544 / 0.501` | `6.25% (3/48)` | `30.77% (12/39)` | `38.5 / 224.0 ms` |
+| **TEST `800` (Elegido)** | **`0.425`** | **`0.191`** | **`0.402`** | **`0.216`** | **`0.634 / 0.634`** | `8.33% (4/48)` | `33.33% (13/39)` | `39.5 /` **`331.5 ms`** |
+
+**Tabla 15:** Desglose de mejora por clase en el conjunto de prueba (`test`) al subir la resolución de `640` a `800 px`.
+
+| Clase en `TEST` | Inst. | Box mAP@50 (`640 → 800`) | Mask mAP@50 (`640 → 800`) | Mask mAP@50-95 (`640 → 800`) |
+| :--- | ---: | :---: | :---: | :---: |
+| `0: mal_desbarbado` | 15 | `0.256 →` **`0.452`** `(+19.6 pts)` | `0.339 →` **`0.404`** `(+6.5 pts)` | `0.116 →` **`0.150`** |
+| `1: abolladura_mal_inyectado` | 33 | `0.320 →` **`0.460`** `(+14.0 pts)` | `0.276 →` **`0.432`** `(+15.6 pts)` | `0.135 →` **`0.214`** |
+| `2: desfase` | 3 | `0.307 →` **`0.335`** `(+2.8 pts)` | `0.307 →` **`0.335`** `(+2.8 pts)` | `0.194 →` **`0.301`** |
+
+---
+
+> Para detalles adicionales de scripts de preparación, entrenamiento y UI, consulta también [README_PIPELINE.md](README_PIPELINE.md) y [README_UI.md](README_UI.md).

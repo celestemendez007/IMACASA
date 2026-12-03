@@ -1,4 +1,15 @@
 .venv
 .git
+.github
 __pycache__
 *.pyc
+.pytest_cache
+.ruff_cache
+dataset_yolo
+runs
+errores_visuales*
+docs
+tests
+logs
+*.pdf
+*.zip

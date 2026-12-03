@@ -21,6 +21,8 @@ Variables de entorno:
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import os
 import secrets
 from datetime import datetime, timezone
@@ -52,9 +54,12 @@ MODE = "c"  # detección + clasificación + localización (bbox + clase por defe
 USER = os.environ.get("AUTH_USER", "imacasa")
 PASSWORD = os.environ.get("AUTH_PASS", "Camisas2026")
 REVIEW_AS = os.environ.get("VISIA_REVIEW_AS", "DEFECTO").upper()
+BUILD = os.environ.get("VISIA_BUILD", os.environ.get("GITHUB_SHA", "local")).strip() or "local"
+LOG_PATH = Path(os.environ.get("VISIA_LOG_PATH", str(ROOT / "logs" / "predicciones.jsonl")))
 
 # ---------------------------------------------------------------- modelo
 _model_path = _resolve_model_path(os.environ.get("PC12_MODEL_PATH", DEFAULT_MODEL_PATH).strip())
+MODEL_SHA256 = hashlib.sha256(_model_path.read_bytes()).hexdigest()
 service = PC12InspectionService(
     InferenceConfig(
         model_path=str(_model_path),
@@ -118,6 +123,8 @@ def info(user: str = Depends(require_auth)) -> dict:
         },
         "por_revisar_como": REVIEW_AS,
         "usuario": user,
+        "model_sha256": MODEL_SHA256,
+        "build": BUILD,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -173,7 +180,33 @@ def to_contract(result: dict) -> dict:
         "discarded_small_masks": result["mascaras_descartadas_por_area"],
         "station": STATION,
         "model": service.model_path.name,
+        "model_sha256": MODEL_SHA256,
+        "build": BUILD,
     }
+
+
+def _append_prediction_log(user: str, filename: str, body: dict) -> None:
+    """Registra cada inspección como una línea JSON en logs/predicciones.jsonl."""
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "usuario": user,
+        "estacion": STATION,
+        "archivo": filename,
+        "verdict": body["verdict"],
+        "status": body["status"],
+        "confidence": body["confidence"],
+        "clases": sorted({d["label"] for d in body["detections"]}),
+        "inference_ms": body["inference_ms"],
+        "model": body["model"],
+        "model_sha256": body["model_sha256"],
+        "build": body["build"],
+    }
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 @app.post("/predict")
@@ -190,6 +223,7 @@ async def predict(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     body = to_contract(result)
+    _append_prediction_log(user, file.filename or "", body)
     if preview:
         body["preview"] = _preview_jpeg(raw)
     return body

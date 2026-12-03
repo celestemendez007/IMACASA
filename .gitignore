@@ -9,9 +9,11 @@ weights/*
 !weights/best_pc12_800.onnx
 !weights/best_pc12_800.pt
 
-# Archivos comprimidos o temporales
+# Archivos comprimidos, logs de ejecución o temporales
 *.zip
 *.log
+logs/
+.ruff_cache/
 
 # Python y entornos virtuales
 __pycache__/

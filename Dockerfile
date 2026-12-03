@@ -1,5 +1,6 @@
 FROM python:3.12-slim
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ARG VISIA_BUILD=local
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 VISIA_BUILD=${VISIA_BUILD}
 RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
