@@ -1,6 +1,6 @@
 # Inspección Visual de Defectos Asistida por IA en Línea de Producción de Machetes IMACASA
 
-**Instituto Kriete de Ingeniería y Ciencias · Ingeniería de la IA (2026.12.02)**  
+**Instituto Kriete de Ingeniería y Ciencias · Ingeniería de la IA (2026.12.03)**  
 **Documento Técnico de Implementación y Plan de Desarrollo (Entrega 2) — Equipo Camisas · Estación PC12 Inyectado**
 
 ---
@@ -10,9 +10,24 @@
 | **Equipo y Estación** | Equipo Camisas — Estación **PC12: Inyectado** (integrado en la plataforma **VisIA** junto a **PC08 Enderezado** y **PC10 Montaje**) |
 | **Integrantes** | Arlette Catalán, Eduardo Torruella, Keylen Méndez y Fabiola Guardado |
 | **Repositorio Git** | https://github.com/celestemendez007/IMACASA |
-| **URL Pública del Túnel** | https://href-calculators-firewall-technologies.trycloudflare.com *(Interfaz en `/ui`; `/health` público; `/info` y `/predict` con Basic Auth)* |
+| **URL Pública del Túnel** | https://darwin-road-disclaimer-practices.trycloudflare.com *(Cloudflare Quick Tunnel HTTPS; Interfaz en `/ui`, `/health` público, `/info`, `/predict` y `/history` con Basic Auth)* |
 | **Modelo de Producción** | `YOLOv8s-seg` a `800 × 800 px` exportado a ONNX (`weights/best_pc12_800.onnx`, `45.27 MB`) y respaldo PyTorch (`weights/best_pc12_800.pt`, `22.77 MB`) |
-| **API, Túnel y Seguridad** | FastAPI + ONNX Runtime (`api.py` + `inference_service.py`) en Docker, expuesto vía Cloudflare Tunnel (`cloudflared`, HTTPS/TLS) con HTTP Basic Auth (`imacasa:Camisas2026`) |
+| **API, Persistencia y Seguridad** | FastAPI + ONNX Runtime (`api.py` + `inference_service.py`) + SQLite (`data/visia_history.db`) en Docker, expuesto vía Cloudflare Tunnel (`cloudflared`, HTTPS/TLS) con HTTP Basic Auth (`imacasa:Camisas2026`) |
+
+---
+
+## Matriz de Cumplimiento de la Rúbrica (Entrega 2 — 100 pts)
+
+| Componente de Rúbrica | Pts | Evidencia en este README y en el Repositorio |
+| :--- | :---: | :--- |
+| **Servicio de inferencia en Docker (API)** | **20** | [Sección 3](#3-servicio-de-inferencia-api-fastapi-docker-y-túnel-público) + [Anexos A, B, D](#anexo-a-guía-de-reproducción) · `api.py`, `inference_service.py`, `Dockerfile`, `.dockerignore`, contrato modo `c`, HTTP Basic Auth, SQLite persistente y Cloudflare Tunnel probado en vivo. |
+| **Demo del modelo de visión** | **15** | [Secciones 1–2](#1-alcance-del-detector-modelo-y-pipeline-de-inferencia) y [4](#4-interfaz-de-usuario-web-visia) + [Anexos F–I](#anexo-f-construcción-del-dataset-adquisición-curación-y-eda) · Alcance modo `(c)` justificado técnica e industrialmente, pipeline de 5 pasos, casos reales `OK`/`Defecto` con JSON y máscaras, y análisis honesto de fallas y brecha `val→test`. |
+| **Prácticas MLOps (CI/CD + reentrenamiento)** | **20** | [Sección 7](#7-prácticas-de-mlops) · `.github/workflows/ci.yml` en verde (`ruff` + **19 pruebas** `pytest` + build/smoke test Docker + publicación GHCR), `model_sha256`/`build`, SQLite + `logs/predicciones.jsonl`, DVC/MLflow, política de reentrenamiento *champion/challenger*, análisis de deriva y *blue/green* + rollback. |
+| **Plan de desarrollo a 6 meses** | **15** | [Sección 8](#8-plan-de-desarrollo-a-6-meses) · Hoja de ruta mes a mes con compuertas G1–G3, hardware cotizado, CAPEX/OPEX, necesidades de IMACASA, evolución técnica, riesgos y paso demo → piloto en sombra → producción asistida. |
+| **Esquema de implementación en planta** | **10** | [Sección 6](#6-esquema-de-implementación-en-planta) · Bosquejo lateral de cabina PC12, tabla operativa, ergonomía, cálculo óptico (`~0.10 mm/px`) y comparativa frente a app móvil y banda transportadora. |
+| **Estimación de datos para producción** | **10** | [Sección 9](#9-datos-cuántas-imágenes-para-producción) · Referencias Ultralytics/MVTec AD, cálculo estadístico de `test`, Tabla 8 por defecto, conversión a ~1,650 machetes físicos + 50 de calibración, división por machete y estrategia de *Active Learning* contra desbalance. |
+| **Arquitectura e integración de las 3 estaciones** | **5** | [Sección 5](#5-arquitectura-e-integración-de-las-tres-estaciones) · Flujo completo PC12 + PC10 + PC08 en nodos *edge*, servidor central, esquema SQLite → PostgreSQL, clase compartida `desfase` y UI VisIA multi-estación con tablero interactivo. |
+| **Calidad del reporte y repositorio** | **5** | Tabla de contenidos navegable, 31 figuras verificadas, glosario técnico exacto, guía de reproducción, estructura del repo y 12 referencias IEEE. |
 
 ---
 
@@ -133,6 +148,25 @@ Al inspeccionar los fallos guardados por `evaluar_modelo.py` en `errores_visuale
 
 *Figura 2: Ejemplos reales de Error Analysis sobre el conjunto `test` con `best_pc12_800`.*
 
+### 2.4. Análisis Profundo: Brecha `val → test`, Matriz de Costos y Comportamiento por Clase
+
+Más allá de las cifras globales, un despliegue industrial serio exige entender **por qué** el modelo se comporta así y cuáles son sus límites reales:
+
+1. **Descomposición de la brecha `val` (`0.673`) vs. `test` (`0.425`):**
+   - **Varianza muestral en conjunto pequeño:** `test` contiene únicamente `39` imágenes con defecto (`33` instancias de `abolladura_mal_inyectado`, `15` de `mal_desbarbado` y solo `3` de `desfase`). En este régimen, **un solo error** desplaza el `FNR` global en `2.56` puntos porcentuales y el `mAP` de `desfase` en más de `30` puntos. Por ello la [Sección 9](#9-datos-cuántas-imágenes-para-producción) fija un tamaño estadístico mínimo de `test` (`~140` imágenes con defecto por clase y `350` `OK`) para reducir el intervalo de confianza a `±5` puntos.
+   - **Cambio de dominio de fondo e iluminación (*background & lighting shift*):** Al capturarse con celular sin cabina, el fondo metálico oxidado con etiquetas y residuos introduce distractores fuera de la pieza (`IMG_2189.jpg`), mientras que la ausencia de luz rasante a `15°–20°` vuelve casi invisibles las micro-abolladuras mate sobre plástico negro (`IMG_2681`). Ambas fuentes de error son **ópticas, no algorítmicas**, y desaparecen con la cabina fija propuesta ([Sección 6](#6-esquema-de-implementación-en-planta)).
+   - **Compresión de escala en defectos milimétricos:** Redimensionar fotos de `3024 × 4032 px` a `800 × 800 px` reduce la resolución lineal `~5×`. Rebabas menores a `2 mm` quedan reducidas a franjas de `3–5 px` de grosor; por eso subir de `640` a `800` mejoró **`+19.6 pts`** en `mal_desbarbado`, y en fase 2 se propone recorte de región de interés (**ROI** del mango) o inferencia por mosaicos (*tiling*).
+
+2. **Análisis de costo asimétrico (`FNR` vs. `FPR`) en manufactura IMACASA:**
+   - Sea $C_{\text{FN}}$ el costo de despachar un machete defectuoso (riesgo de lesión al usuario por rebaba cortante, devolución de lote, daño de marca) y $C_{\text{FP}}$ el costo de una revisión visual rápida de 3 segundos en mesa QA ($C_{\text{FN}} \gg C_{\text{FP}}$).
+   - Un umbral único estándar (`0.25`) deja escapar `33.33%` de defectos (`FNR` inaceptable).
+   - Al separar en **doble umbral (`0.12` / `0.35`)**, el rechazo automático (`>= 0.35`) opera con apenas **`2.08%` de `FPR`** (`1/48` falsas alarmas) capturando el `61.5%` de los defectos sin intervención humana; y la franja `Por revisar` (`[0.12, 0.35)`) rescata otro `+20.6%` de defectos llevando la **captura total a `82.1%`**, mientras el **`87.5%` de las piezas `OK` (`42/48`)** pasan automáticamente sin frenar al inspector.
+
+3. **Diagnóstico diferencial por clase:**
+   - **`mal_desbarbado` (`Box mAP@50 = 0.452`, `+19.6 pts` al pasar a `800 px`):** Muy sensible a la resolución y al contraste en el borde del mango; se beneficiará enormemente de fondo negro mate + recorte ROI.
+   - **`abolladura_mal_inyectado` (`Mask mAP@50 = 0.432`, `+15.6 pts`):** Es la clase con mayor diversidad visual (engloba 5 subtipos: abolladuras, remaches derretidos, huellas, rechupes y marcas de flujo); requiere luz rasante direccional para resaltar el relieve 3D.
+   - **`desfase` (`n = 22` totales, `3` en `test`):** Su geometría es repetible (siempre en la línea de unión del molde), pero la muestra actual es insuficiente para generalizar; requiere captura dirigida de piezas rechazadas en vista de perfil.
+
 ---
 
 ## 3. Servicio de Inferencia, API FastAPI, Docker y Túnel Público
@@ -246,7 +280,7 @@ Las Figuras 6 a 8 muestran los módulos principales (las vistas *Historial* y *M
 - **Vista *Inspeccionar*:** Carga de imágenes por arrastre, archivo, cámara del dispositivo o las 6 muestras de `pruebas/`. Las detecciones se dibujan sobre la foto en **SVG** con un color por clase: máscara, caja (sólida para `Defecto`, punteada para `Por revisar`) y etiqueta, cada una activable por separado, más zoom y visor del JSON de `/predict`.
 - **Humano en el bucle (*Revisión de QA*):** Ante piezas `Por revisar` (o para corregir cualquier veredicto), el inspector confirma con botones *Es defecto* / *Está OK*, enviando `PATCH /history/{id}/qa` para persistir usuario, estado y hora de revisión directamente en la base de datos SQLite para futuros reentrenamientos.
 - **Vista *Historial* persistente (SQLite) y exportación CSV:** Sincroniza automáticamente con `GET /history` la base de datos SQLite del servidor (`data/visia_history.db`, con botón *Actualizar*), mostrando **tanto las inspecciones realizadas desde la interfaz web como las ejecutadas por `curl`/API** sin que se borren al cerrar el navegador o reiniciar el servicio (usando `localStorage` solo como respaldo en *Modo demo*). Incluye miniaturas con polígonos SVG, KPIs del turno (total, `%` con defecto, pendientes de confirmar y latencia media), gráfico de barras por tipo de defecto, filtros combinables (estación, fechas, defecto y veredicto), modal de detalle con origen (`UI web` / `API / curl`) y exportación a CSV compatible con Excel (UTF-8 con BOM).
-- **Vistas *Estaciones* (con KPIs de planta en vivo) y *Modelo y servicio*:** Presenta la arquitectura multi-estación (`PC12` conectada; `PC08` y `PC10` planificadas bajo el mismo contrato `/predict` con desambiguación de `desfase`), un panel en vivo dentro de **Inyectado PC12** calculado desde SQLite con **FPY (*First Pass Yield*)**, **tasa de automatización**, **desacuerdo IA vs. QA (con alerta MLOps `> 10%`)**, **severidad media (`area_px` y regiones/pieza)**, **confianza media**, **latencia media / P95** y **defecto dominante con acción sugerida en máquina**; además del estado en tiempo real, comandos `curl` copiables, métricas oficiales, tabla de umbrales y limitaciones del prototipo.
+- **Vistas *Estaciones* (con tablero interactivo de 4 gráficas SVG) y *Modelo y servicio*:** Presenta la arquitectura multi-estación (`PC12` conectada; `PC08` y `PC10` planificadas bajo el mismo contrato `/predict` con desambiguación de `desfase`). Dentro de la tarjeta **Inyectado PC12** muestra una vista previa en vivo (mini-dona FPY + conteo en SQLite) que, **al darle clic**, abre un **Tablero Operativo Interactivo** alimentado en tiempo real desde SQLite con: (a) **6 tarjetas KPI de piso de planta** —**FPY (*First Pass Yield*)**, **tasa de automatización IA**, **desacuerdo IA vs. QA (con alerta MLOps automática `> 10%`)**, **severidad media (`area_px` y regiones/pieza)**, **confianza media** y **latencia media / P95**—; (b) **banner de defecto dominante y acción correctiva sugerida en inyectora/molde**; y (c) **4 gráficas SVG nativas con *tooltips*** (dona de distribución FPY, Pareto de defectos por clase, línea de tendencia temporal de confianza frente a los umbrales `0.12`/`0.35`, y barras de latencia frente a la meta de `500 ms`). La vista *Modelo y servicio* muestra el estado en vivo, comandos `curl` copiables, métricas oficiales, tabla de umbrales y limitaciones conocidas.
 
 <p align="center">
   <img src="docs/figuras/ui_login.png" alt="Pantalla de inicio de sesión de VisIA" width="380" />
@@ -272,7 +306,20 @@ Las tres estaciones usan el mismo contrato `/predict`: cada una corre su propio 
 - **Inferencia en *edge*, no en la nube:** cada nodo responde en la LAN aunque falle internet (`331.5 ms` por pieza en CPU, [Tabla 14](#anexo-i-comparativa-de-resolución-y-selección-del-modelo)). Si el servidor central no responde, el nodo guarda los resultados en su registro local y los sincroniza después.
 - **Base de datos central (PostgreSQL):** una fila por inspección con estación, pieza, fecha, veredicto, estado, confianza, clases, ruta de la imagen, `model_sha256` y revisión de QA. Las imágenes van a un almacenamiento de archivos (**NAS** o **MinIO**) y la base guarda solo la ruta.
 - **Un mismo defecto en dos estaciones:** el desfase de cacha aparece en **PC10** (cachas remachadas) y **PC12** (cacha inyectada). Ambas usan la clase `desfase` y el campo `estacion` distingue el origen, así el historial compara la misma falla entre líneas.
-- **Interfaz única:** VisIA ya incluye el selector de estaciones y el historial filtrable por estación, fecha y defecto ([Sección 4](#4-interfaz-de-usuario-web-visia)).
+- **Interfaz única:** VisIA ya incluye el selector de estaciones, el tablero interactivo de KPIs/gráficas por estación y el historial filtrable por estación, fecha y defecto ([Sección 4](#4-interfaz-de-usuario-web-visia)).
+
+### 5.1. Migración Limpia del Esquema de Datos (`SQLite` hoy → `PostgreSQL` en Planta)
+
+El demo ya implementa en `api.py` la tabla `inspections` sobre **SQLite (`data/visia_history.db`, modo `WAL`)** con exactamente las columnas necesarias para escalar 1-a-1 a **PostgreSQL** en el servidor central de IMACASA sin modificar ni el contrato `/predict` ni el frontend VisIA:
+
+| Columna (`inspections`) | Tipo | Propósito operativo y MLOps |
+| :--- | :--- | :--- |
+| `id`, `ts`, `timestamp_iso` | `TEXT` / `INTEGER` | Clave única de inspección y marca temporal UTC para KPIs por turno/día. |
+| `station`, `file`, `user`, `source` | `TEXT` | Identifica estación (`PC12`/`PC10`/`PC08`), archivo, operador y origen (`web` o `api`). |
+| `verdict`, `status`, `primary_label`, `confidence` | `TEXT` / `REAL` | Veredicto binario, estado de 3 niveles, falla líder y confianza (detección de *drift*). |
+| `detections_json`, `image_w`, `image_h`, `inference_ms` | `TEXT` / `INT` / `REAL` | Polígonos, áreas (`area_px` para severidad/desgaste de molde) y latencia P95. |
+| `model`, `model_sha256`, `build` | `TEXT` | Trazabilidad exacta entre cada veredicto, los pesos ONNX y el *commit* Docker. |
+| `qa_status`, `qa_by`, `qa_ts` | `TEXT` / `INTEGER` | Confirmación o corrección *human-in-the-loop* para calcular desacuerdo IA–QA y reentrenar. |
 
 ---
 
@@ -295,7 +342,14 @@ Proponemos una **cabina fija de inspección en la mesa de QA de PC12**: el inspe
 | **Cómo se conecta** | Cámara por GigE al nodo *edge*; el nodo llama a `/predict` en local y envía el resultado al servidor central por la LAN. |
 
 - **Ergonomía y operación:** La boca frontal abierta permite entrar con la mano sin levantar la pieza; el pedal deja las dos manos libres; el monitor queda a la altura de la vista. La cabina opaca y el fondo negro mate eliminan las dos causas de error del análisis visual ([Sección 2.3](#23-análisis-visual-de-errores-error-analysis)): residuos sobre la mesa y marcas de bajo contraste sin luz rasante.
-- **Por qué cabina y no las alternativas:** Una app móvil sería más barata, pero repite el problema del demo: cada foto con distinta distancia, ángulo y luz. Una estación sobre banda exige cámaras más rápidas y sincronización con la línea, y en PC12 la inspección ya es pieza por pieza. La cabina da imágenes consistentes sin cambiar el flujo de trabajo.
+- **Dimensionamiento óptico de la cabina:** Con la cámara **Basler ace 2 de 5 MP** (`2592 × 1944 px`), lente de `8 mm` a `40 cm` de altura y campo visual de `~25 cm` (cubriendo holgadamente todo el mango de `~14–16 cm` + margen de hoja), la resolución espacial efectiva es de **`~0.10 mm/píxel`**. Esto implica que una rebaba crítica de `0.5 mm × 3 mm` abarca `~150 px²`, alineándose exactamente con nuestro filtro geométrico `min_mask_area_px = 150` y eliminando la pérdida de detalle que hoy ocurre con fotos de celular.
+- **Análisis comparativo de alternativas de estación:**
+
+| Alternativa | Repetibilidad óptica | Tiempo de ciclo | Impacto en línea PC12 | Costo estimado | Decisión |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Cabina fija en mesa QA (Elegida)** | **Alta** (distancia, ángulo y luz constantes) | `< 1 s` (pedal + manos libres) | Nulo (se integra en la mesa QA actual) | Medio (`USD 2.5–4.2k`) | **Seleccionada:** elimina las dos causas raíz de error sin alterar el flujo de trabajo. |
+| App móvil / tablet manual | Baja (varía distancia, ángulo y reflejos) | `5–8 s` por pieza | Alto (ocupa ambas manos) | Bajo | Descartada: repite los fallos del demo y fatiga al operador. |
+| Estación en línea sobre banda | Media-Alta (requiere *trigger* + *line-scan*) | `< 0.2 s` | Muy alto (obra mecánica y PLC) | Alto (`> USD 12k`) | Descartada en fase 1: PC12 ya inspecciona pieza por pieza en mesa. |
 
 ---
 
@@ -334,6 +388,29 @@ El repositorio incluye el workflow `.github/workflows/ci.yml` de GitHub Actions,
 | **Monitoreo** | A partir del registro de predicciones: confianza por pieza, tasa de defecto por clase y turno, porcentaje de `Por revisar` y **tasa de desacuerdo de QA** (veces que QA corrige al modelo). |
 | **Señales de degradación** | (1) Desacuerdo de QA sobre `10%` en una semana. (2) `Por revisar` al doble de su línea base durante dos semanas. (3) Cambio en la distribución de confianzas frente a la semana de referencia (**prueba de Kolmogórov-Smirnov**). (4) Caída de nitidez o brillo de las imágenes (**varianza del Laplaciano**, como en el EDA): indica un problema de cámara o luz, no del modelo. |
 
+### 7.4. Análisis Profundo de Deriva (*Drift*), Monitoreo Activo y Despliegue Azul/Verde
+
+1. **Separación entre deriva física (*Data/Covariate Drift*) y deriva del modelo (*Concept Drift*):**
+   - **Deriva física (cámara/iluminación):** en una planta industrial el polvo plástico, vibración o desgaste de barras LED degrada la imagen antes de que cambie el producto. Al monitorear **varianza del Laplaciano** y brillo medio por imagen, distinguimos inmediatamente un fallo óptico (limpiar lente o ajustar LED) de un fallo del modelo, evitando reentrenar innecesariamente con fotos degradadas.
+   - **Deriva de concepto o proceso:** un cambio de proveedor de polímero, color de cacha o desgaste acelerado de molde altera la distribución de confianzas (detectado con la prueba estadística **Kolmogórov-Smirnov** de dos muestras, $p < 0.01$) y eleva el porcentaje de **`Desacuerdo IA vs. QA > 10%`**. Este último indicador ya está **implementado en vivo** dentro del tablero interactivo de **Estaciones → Inyectado PC12** en VisIA junto con la gráfica temporal de tendencia de confianza y la gráfica de latencia vs. meta `500 ms`.
+2. **Procedimiento concreto de despliegue azul/verde (*Blue/Green*) y *Rollback* en `< 60 s`:**
+   ```bash
+   # 1. Descargar la nueva imagen verificada por CI/CD desde GHCR (versión "verde")
+   docker pull ghcr.io/celestemendez007/imacasa-pc12:<nuevo_sha>
+
+   # 2. Levantar la nueva versión en puerto 8001 compartiendo el volumen persistente SQLite
+   docker run -d --name imacasa-pc12-green -p 8001:8000 \
+     -v visia_data:/app/data -e AUTH_USER=imacasa -e AUTH_PASS="<contrasena>" \
+     ghcr.io/celestemendez007/imacasa-pc12:<nuevo_sha>
+
+   # 3. Smoke test automatizado antes de mover tráfico
+   curl -sf http://localhost:8001/health
+   curl -sf -u imacasa:"<contrasena>" -F "file=@pruebas/IMG_2870.jpeg" http://localhost:8001/predict
+
+   # 4. Conmutar proxy/túnel del puerto 8000 -> 8001 (cero caída) y retirar contenedor azul
+   # Rollback inmediato (< 60 s): revertir proxy a 8000 o levantar etiqueta <sha_anterior>
+   ```
+
 ---
 
 ## 8. Plan de Desarrollo a 6 Meses
@@ -367,6 +444,11 @@ El plan lleva el demo a producción asistida en PC12 en cuatro meses, con tres c
 | **Pedal, monitor y red** | Pedal de disparo, monitor o tablet, switch con PoE | Estimado `USD 200–400` |
 
 > La cámara tiene un plazo de entrega de unas tres semanas, por eso su compra es lo primero del mes 1.
+
+**Estimación de inversión (CAPEX / OPEX) y retorno operativo:**
+- **CAPEX estimado por estación completa:** **`USD 2,500 – 4,200`** (combinando Basler ace 2 + lente `8 mm` + 3 barras LED + Jetson Orin Nano Super o mini PC i5 + cabina/cuna/pedal/PoE).
+- **OPEX recurrente en nube:** **`USD 0/mes`** — al ejecutar ONNX Runtime / TensorRT 100% *on-premise* en nodos *edge* dentro de la LAN de IMACASA con herramientas *open-source* (Docker, FastAPI, PostgreSQL, DVC, MLflow), no existen costos por llamada de API ni licencias de visión propietarias.
+- **Palancas de retorno para IMACASA:** (1) reducción directa de reclamos y devoluciones por escapes de rebabas/abolladuras; (2) liberación de carga repetitiva del inspector de QA (más del `80%` de piezas resueltas automáticamente); (3) detección temprana de desgaste del molde monitoreando la tendencia del área media de defecto (`area_px`) en el tablero PC12; y (4) reutilización de la misma plataforma VisIA y servidor central al expandir a PC10 y PC08.
 
 ### 8.2. Qué Necesitamos de IMACASA
 
@@ -424,6 +506,10 @@ Estimar un `FPR` de `2%` con margen de `±1.5` puntos requiere `n ≈ 335` imág
 
 - **Conversión a machetes físicos:** En la cabina se toman 3 vistas por machete (cara A, cara B y perfil); un defecto suele verse bien en dos de ellas, así que contamos **2 imágenes útiles por machete**. Eso da unos **1,650 machetes** para las tres clases y las piezas `OK`, más **50** para calibrar la escala. A unos 20 segundos por machete, la captura toma cerca de **10 horas**, repartidas en los meses 1 y 2.
 - **División por machete, no por foto:** Todas las fotos de un machete van al mismo conjunto, para que el modelo no se evalúe con piezas que ya vio desde otro ángulo. El `test` se congela y es el que usa la compuerta de aceptación ([Sección 7](#7-prácticas-de-mlops)).
+- **Estrategia ante desbalance de clases y *Active Learning*:**
+  - **Por qué `OK` usa split `30/35/35`:** En YOLOv8 las fotos sanas actúan como *background* negativo; con ~`300` imágenes limpias y variadas en `train` basta para evitar falsos positivos, lo que permite destinar `350` piezas `OK` a `val` y `350` a `test` para estimar el `FPR` de `2%` con alta precisión (`±1.5` puntos).
+  - **Captura eficiente de la clase minoritaria (`desfase`):** En lugar de esperar meses fotografiando línea normal para hallar 200 desfases, se coordina con QA para apartar los rechazos históricos y cajas de chatarra de PC12/PC10 durante los meses 1–2, fotografiándolos siempre con vista de perfil y luz rasante.
+  - **Reducción de costo de etiquetado vía *Active Learning*:** Una vez en piloto (mes 4), el sistema guarda automáticamente en SQLite todas las piezas `Por revisar` (`0.12 <= conf < 0.35`) y los desacuerdos de QA. Priorizar el etiquetado exclusivamente sobre ese subconjunto de alta incertidumbre permite alcanzar la misma mejora de `mAP` etiquetando entre **30% y 50% menos imágenes** que con muestreo aleatorio.
 
 ---
 
