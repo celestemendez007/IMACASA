@@ -12,6 +12,7 @@ weights/*
 # Archivos comprimidos, logs de ejecución o temporales
 *.zip
 *.log
+data/
 logs/
 .ruff_cache/
 

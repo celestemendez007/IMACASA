@@ -4,10 +4,13 @@ Implementa el contrato pedido en la Entrega 2 sobre el servicio del repositorio
 (`inference_service.PC12InspectionService`, YOLOv8s-seg 800 en ONNX) y sirve la
 interfaz web VisIA en la misma URL del túnel:
 
-    GET  /health   sin autenticación  -> {"status": "ok"}
-    GET  /info     Basic Auth         -> equipo, estación, versión, modo, modelo, timestamp
-    POST /predict  Basic Auth         -> veredicto según el contrato (modo c)
-    GET  /         interfaz VisIA (carpeta ui/)
+    GET    /health           sin autenticación  -> {"status": "ok"}
+    GET    /info             Basic Auth         -> equipo, estación, versión, modo, modelo, timestamp
+    POST   /predict          Basic Auth         -> veredicto según el contrato (modo c) y guarda en SQLite
+    GET    /history          Basic Auth         -> historial persistente de inspecciones (SQLite)
+    PATCH  /history/{id}/qa  Basic Auth         -> registra revisión humana de QA sobre una inspección
+    DELETE /history          Basic Auth         -> limpia la tabla de historial
+    GET    /                 interfaz VisIA (carpeta ui/)
 
 Ejecutar:
     uvicorn api:app --host 0.0.0.0 --port 8000
@@ -15,6 +18,8 @@ Ejecutar:
 Variables de entorno:
     AUTH_USER / AUTH_PASS         credenciales de Basic Auth (por defecto imacasa / Camisas2026)
     VISIA_REVIEW_AS               veredicto binario para el estado "Por revisar": DEFECTO (defecto) u OK
+    VISIA_DB_PATH                 ruta de la base SQLite persistente (por defecto data/visia_history.db)
+    VISIA_LOG_PATH                ruta del log JSONL de predicciones (por defecto logs/predicciones.jsonl)
     PC12_MODEL_PATH, PC12_IMGSZ, PC12_DEVICE   igual que en inference_service.py
 """
 
@@ -25,15 +30,20 @@ import hashlib
 import json
 import os
 import secrets
+import sqlite3
+import time
+import uuid
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
+from pydantic import BaseModel
 
 from inference_service import (
     DEFAULT_IMGSZ,
@@ -56,6 +66,7 @@ PASSWORD = os.environ.get("AUTH_PASS", "Camisas2026")
 REVIEW_AS = os.environ.get("VISIA_REVIEW_AS", "DEFECTO").upper()
 BUILD = os.environ.get("VISIA_BUILD", os.environ.get("GITHUB_SHA", "local")).strip() or "local"
 LOG_PATH = Path(os.environ.get("VISIA_LOG_PATH", str(ROOT / "logs" / "predicciones.jsonl")))
+DB_PATH = Path(os.environ.get("VISIA_DB_PATH", str(ROOT / "data" / "visia_history.db")))
 
 # ---------------------------------------------------------------- modelo
 _model_path = _resolve_model_path(os.environ.get("PC12_MODEL_PATH", DEFAULT_MODEL_PATH).strip())
@@ -129,14 +140,150 @@ def info(user: str = Depends(require_auth)) -> dict:
     }
 
 
-def _preview_jpeg(raw: bytes, max_side: int = 1400) -> str:
-    """JPEG reducido y ya orientado (EXIF) para navegadores que no abren HEIC."""
+def _preview_jpeg(raw: bytes, max_side: int = 1400, quality: int = 82) -> str:
+    """JPEG reducido y ya orientado (EXIF) para navegadores que no abren HEIC o miniaturas."""
     with Image.open(BytesIO(raw)) as im:
         im = ImageOps.exif_transpose(im).convert("RGB")
         im.thumbnail((max_side, max_side))
         buf = BytesIO()
-        im.save(buf, format="JPEG", quality=82)
+        im.save(buf, format="JPEG", quality=quality)
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+# ---------------------------------------------------------------- base de datos SQLite (historial persistente)
+def _db_connect() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _init_db() -> None:
+    try:
+        with _db_connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS inspections (
+                    id TEXT PRIMARY KEY,
+                    ts INTEGER NOT NULL,
+                    timestamp_iso TEXT NOT NULL,
+                    station TEXT NOT NULL,
+                    file TEXT NOT NULL,
+                    user TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    primary_label TEXT,
+                    confidence REAL NOT NULL,
+                    inference_ms REAL NOT NULL,
+                    image_w INTEGER NOT NULL,
+                    image_h INTEGER NOT NULL,
+                    model TEXT NOT NULL,
+                    model_sha256 TEXT NOT NULL,
+                    build TEXT NOT NULL,
+                    detections_json TEXT NOT NULL,
+                    thumb TEXT,
+                    qa_status TEXT,
+                    qa_by TEXT,
+                    qa_ts INTEGER
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_inspections_ts ON inspections(ts DESC)")
+    except sqlite3.Error:
+        pass
+
+
+_init_db()
+
+
+def _save_history_row(user: str, filename: str, source: str, body: dict, thumb: str | None) -> str:
+    """Guarda la inspección en SQLite y devuelve su identificador único."""
+    item_id = uuid.uuid4().hex[:12]
+    ts_ms = int(time.time() * 1000)
+    ts_iso = datetime.now(timezone.utc).isoformat()
+    slim_dets = [
+        {
+            "label": d.get("label"),
+            "score": d.get("score"),
+            "status": d.get("status"),
+            "bbox": d.get("bbox"),
+            "area": d.get("area_px"),
+            "polygon": (d.get("polygon") or [])[:80],
+        }
+        for d in body.get("detections", [])
+    ]
+    img_w, img_h = body.get("image_size", [0, 0])
+    try:
+        _init_db()
+        with _db_connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO inspections (
+                    id, ts, timestamp_iso, station, file, user, source,
+                    verdict, status, primary_label, confidence, inference_ms,
+                    image_w, image_h, model, model_sha256, build,
+                    detections_json, thumb
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item_id,
+                    ts_ms,
+                    ts_iso,
+                    body.get("station", STATION),
+                    filename or "captura.jpg",
+                    user,
+                    source,
+                    body["verdict"],
+                    body["status"],
+                    body.get("primary_label"),
+                    float(body["confidence"]),
+                    float(body["inference_ms"]),
+                    int(img_w),
+                    int(img_h),
+                    body.get("model", service.model_path.name),
+                    body.get("model_sha256", MODEL_SHA256),
+                    body.get("build", BUILD),
+                    json.dumps(slim_dets, ensure_ascii=False),
+                    thumb,
+                ),
+            )
+    except sqlite3.Error:
+        pass
+    return item_id
+
+
+def _row_to_history_item(row: sqlite3.Row) -> dict:
+    qa = None
+    if row["qa_status"]:
+        qa = {"status": row["qa_status"], "by": row["qa_by"] or "QA", "ts": row["qa_ts"]}
+    return {
+        "id": row["id"],
+        "ts": row["ts"],
+        "timestamp": row["timestamp_iso"],
+        "station": row["station"],
+        "file": row["file"],
+        "user": row["user"],
+        "source": row["source"],
+        "demo": False,
+        "verdict": row["verdict"],
+        "status": row["status"],
+        "primary": row["primary_label"],
+        "confidence": row["confidence"],
+        "ms": row["inference_ms"],
+        "imageSize": [row["image_w"], row["image_h"]],
+        "model": row["model"],
+        "model_sha256": row["model_sha256"],
+        "build": row["build"],
+        "detections": json.loads(row["detections_json"]),
+        "thumb": row["thumb"],
+        "qa": qa,
+    }
+
+
+class QAReviewPayload(BaseModel):
+    status: Literal["OK", "DEFECTO"]
 
 
 def to_contract(result: dict) -> dict:
@@ -211,6 +358,7 @@ def _append_prediction_log(user: str, filename: str, body: dict) -> None:
 
 @app.post("/predict")
 async def predict(
+    request: Request,
     file: UploadFile = File(...),
     preview: bool = Query(False, description="Incluye un JPEG reducido de la imagen (útil para HEIC)"),
     user: str = Depends(require_auth),
@@ -223,10 +371,62 @@ async def predict(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     body = to_contract(result)
+    source = "web" if request.headers.get("X-VisIA-Client") else "api"
+    try:
+        thumb = _preview_jpeg(raw, max_side=360, quality=72)
+    except Exception:
+        thumb = None
+    body["history_id"] = _save_history_row(user, file.filename or "captura.jpg", source, body, thumb)
     _append_prediction_log(user, file.filename or "", body)
     if preview:
         body["preview"] = _preview_jpeg(raw)
     return body
+
+
+@app.get("/history")
+def list_history(
+    limit: int = Query(120, ge=1, le=500),
+    user: str = Depends(require_auth),
+) -> dict:
+    _init_db()
+    with _db_connect() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM inspections").fetchone()[0]
+        rows = conn.execute(
+            "SELECT * FROM inspections ORDER BY ts DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return {
+        "items": [_row_to_history_item(r) for r in rows],
+        "total": total,
+        "db": DB_PATH.name,
+    }
+
+
+@app.patch("/history/{item_id}/qa")
+def update_history_qa(
+    item_id: str,
+    payload: QAReviewPayload,
+    user: str = Depends(require_auth),
+) -> dict:
+    qa_ts = int(time.time() * 1000)
+    _init_db()
+    with _db_connect() as conn:
+        cur = conn.execute(
+            "UPDATE inspections SET qa_status = ?, qa_by = ?, qa_ts = ? WHERE id = ?",
+            (payload.status, user, qa_ts, item_id),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Inspección no encontrada en el historial.")
+    return {"id": item_id, "qa": {"status": payload.status, "by": user, "ts": qa_ts}}
+
+
+@app.delete("/history")
+def clear_history(user: str = Depends(require_auth)) -> dict:
+    _init_db()
+    with _db_connect() as conn:
+        cur = conn.execute("DELETE FROM inspections")
+        deleted = cur.rowcount
+    return {"deleted": deleted}
 
 
 # ---------------------------------------------------------------- interfaz web

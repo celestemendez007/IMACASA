@@ -197,10 +197,10 @@ function normalizeBase(url) {
   return /^https?:\/\//i.test(u) ? u : `https://${u}`;
 }
 
-async function apiFetch(path, { method = 'GET', body, auth = true, timeout = 60000 } = {}) {
+async function apiFetch(path, { method = 'GET', body, auth = true, timeout = 60000, headers: extraHeaders = {} } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
-  const headers = { 'X-VisIA-Client': 'web' };
+  const headers = { 'X-VisIA-Client': 'web', ...extraHeaders };
   if (auth && S.auth) headers.Authorization = S.auth;
   try {
     return await fetch(S.base + path, { method, body, headers, signal: ctrl.signal, cache: 'no-store' });
@@ -260,6 +260,7 @@ function normalizeResult(r) {
   return {
     status, verdict, confidence, primary, detections: dets,
     imageSize: size, ms, mode: r.mode || 'c', model: r.model || MODEL_FACTS.file,
+    historyId: r.history_id || null,
     preview: r.preview || null, raw,
   };
 }
@@ -449,7 +450,7 @@ function go(view) {
   S.view = view;
   document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('on', v.id === 'view-' + view));
-  if (view === 'history') renderHistory();
+  if (view === 'history') { renderHistory(); if (!S.demo && !S.staticBuild) loadHistory(); }
   if (view === 'stations') renderStations();
   if (view === 'model') renderModel();
   window.scrollTo(0, 0);
@@ -551,6 +552,7 @@ async function inspectFile(file, name) {
       const done = async () => { entry.thumb = await makeThumb(img); saveHistory(); };
       img.complete ? done() : img.addEventListener('load', done, { once: true });
     }
+    if (!S.demo && !S.staticBuild) loadHistory();
   } catch (ex) {
     S.current.error = ex.message;
     $('stage').querySelector('.busy')?.remove();
@@ -732,10 +734,25 @@ function qaHTML(r, entry) {
     <p class="faint" style="font-size:12px;margin:6px 0 0">Las correcciones de QA se guardan como etiquetas para reentrenar el modelo.</p>`;
 }
 
-function setQA(id, status) {
+async function setQA(id, status) {
   const e = S.history.find((x) => x.id === id);
   if (!e) return;
-  e.qa = { status, by: S.user || 'QA', ts: Date.now() };
+  let qaObj = { status, by: S.user || 'QA', ts: Date.now() };
+  if (!S.demo && !S.staticBuild) {
+    try {
+      const r = await apiFetch(`/history/${encodeURIComponent(id)}/qa`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status }),
+        timeout: 10000,
+      });
+      if (r.ok) {
+        const j = await r.json();
+        if (j.qa) qaObj = j.qa;
+      }
+    } catch { /* fallback local */ }
+  }
+  e.qa = qaObj;
   S.qaEditing = false;
   saveHistory();
   toast(`Pieza marcada como ${STATUS[status].label}`);
@@ -744,13 +761,14 @@ function setQA(id, status) {
 }
 
 /* =====================================================================
- * 7. HISTORIAL (guardado en el navegador)
+ * 7. HISTORIAL (persistido en SQLite en el servidor; localStorage en demo)
  * ===================================================================== */
 
 function buildEntry(name, r) {
   return {
-    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    id: r.historyId || (Date.now().toString(36) + Math.random().toString(36).slice(2, 6)),
     ts: Date.now(), station: S.station, file: name, user: S.user, demo: S.demo,
+    source: S.demo ? 'demo' : 'web',
     status: r.status, verdict: r.verdict, primary: r.primary, confidence: r.confidence,
     ms: r.ms, imageSize: r.imageSize, model: r.model,
     detections: r.detections.map((d) => ({ ...d, polygon: (d.polygon || []).slice(0, 80) })),
@@ -758,12 +776,38 @@ function buildEntry(name, r) {
   };
 }
 
-function loadHistory() { S.history = store.get('localStorage', HISTORY_KEY) || []; updateHistoryCount(); }
+async function loadHistory() {
+  if (S.demo || S.staticBuild) {
+    S.history = store.get('localStorage', HISTORY_KEY) || [];
+    updateHistoryCount();
+    if (S.view === 'history') renderHistory();
+    return;
+  }
+  try {
+    const r = await apiFetch(`/history?limit=${HISTORY_MAX}`, { timeout: 10000 });
+    if (r.status === 401) { forceLogout('La sesión expiró o las credenciales cambiaron.'); return; }
+    if (r.ok) {
+      const data = await r.json();
+      S.history = Array.isArray(data.items) ? data.items : [];
+      updateHistoryCount();
+      if (S.view === 'history') renderHistory();
+      return;
+    }
+  } catch { /* fallback a caché local */ }
+  S.history = store.get('localStorage', HISTORY_KEY) || [];
+  updateHistoryCount();
+  if (S.view === 'history') renderHistory();
+}
 function saveHistory() {
-  while (!store.set('localStorage', HISTORY_KEY, S.history) && S.history.length > 10) S.history.splice(-10);
+  if (S.demo || S.staticBuild) {
+    while (!store.set('localStorage', HISTORY_KEY, S.history) && S.history.length > 10) S.history.splice(-10);
+  }
   updateHistoryCount();
 }
-function addHistory(e) { S.history.unshift(e); S.history = S.history.slice(0, HISTORY_MAX); saveHistory(); }
+function addHistory(e) {
+  S.history = [e, ...S.history.filter((x) => x.id !== e.id)].slice(0, HISTORY_MAX);
+  saveHistory();
+}
 function updateHistoryCount() { $('nav-history-count').textContent = S.history.length || ''; }
 
 function makeThumb(img) {
@@ -795,6 +839,12 @@ function filteredHistory() {
 }
 
 function renderHistory() {
+  const sub = $('history-sub');
+  if (sub) {
+    sub.textContent = S.demo || S.staticBuild
+      ? 'Inspecciones guardadas en este navegador (modo demo)'
+      : 'Inspecciones guardadas en la base de datos SQLite del servidor (UI y API/curl)';
+  }
   if (!S.filters) S.filters = defaultFilters();
   const f = S.filters;
 
@@ -873,7 +923,7 @@ function openHistoryDetail(id) {
           <dt>Revisión QA</dt><dd>${e.qa ? `${STATUS[e.qa.status].label} · ${esc(e.qa.by)} · ${fmtDateTime(e.qa.ts)}` : 'Sin revisar'}</dd>
           <dt>Latencia</dt><dd class="num">${e.ms != null ? Math.round(e.ms) + ' ms' : '—'}</dd>
           <dt>Modelo</dt><dd>${esc(e.model)}</dd>
-          <dt>Usuario</dt><dd>${esc(e.user)}${e.demo ? ' (demo)' : ''}</dd>
+          <dt>Usuario</dt><dd>${esc(e.user)}${e.demo ? ' (demo)' : e.source === 'api' ? ' (API / curl)' : ' (UI web)'}</dd>
         </dl>
         <div style="margin-top:14px">${e.detections.map((d) => `<div class="det-item"><span class="sw" style="background:${cls(d.label).color}"></span>
           <div class="nm">${esc(cls(d.label).name)}</div><span class="pill ${STATUS[d.status].css}">${STATUS[d.status].label}</span><span class="sc num">${Math.round(d.score * 100)}%</span></div>`).join('')}</div>
@@ -900,12 +950,27 @@ $('history-export').addEventListener('click', () => {
   document.body.appendChild(a); a.click(); a.remove();
 });
 
+$('history-refresh')?.addEventListener('click', async () => {
+  await loadHistory();
+  toast(S.demo ? 'Historial en modo demo actualizado' : 'Historial sincronizado desde SQLite');
+});
+
 $('history-clear').addEventListener('click', () => {
   if (!S.history.length) { toast('El historial ya está vacío.'); return; }
+  const where = S.demo || S.staticBuild ? 'en este navegador' : 'en la base de datos SQLite del servidor';
   openModal(`<div class="modal-head"><b>Borrar historial</b></div>
-    <div class="modal-body"><p style="margin-top:0">Se borrarán las ${S.history.length} inspecciones guardadas en este navegador, incluidas las revisiones de QA. No se puede deshacer.</p>
+    <div class="modal-body"><p style="margin-top:0">Se borrarán las ${S.history.length} inspecciones guardadas ${where}, incluidas las revisiones de QA. No se puede deshacer.</p>
     <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn sm" data-close>Cancelar</button><button class="btn sm primary" id="confirm-clear">Borrar</button></div></div>`, { narrow: true });
-  $('confirm-clear').addEventListener('click', () => { S.history = []; saveHistory(); closeModal(); renderHistory(); toast('Historial borrado'); });
+  $('confirm-clear').addEventListener('click', async () => {
+    if (!S.demo && !S.staticBuild) {
+      try { await apiFetch('/history', { method: 'DELETE', timeout: 10000 }); } catch { /* ignore */ }
+    }
+    S.history = [];
+    saveHistory();
+    closeModal();
+    renderHistory();
+    toast('Historial borrado');
+  });
 });
 
 /* =====================================================================
@@ -971,7 +1036,8 @@ function renderModel() {
   const eps = [
     ['GET', '/health', 'Sin autenticación. Responde {"status": "ok"}.', `curl -i ${base}/health`],
     ['GET', '/info', 'Basic Auth. Sin credenciales responde 401.', `curl -i -u ${cred} ${base}/info`],
-    ['POST', '/predict', 'Basic Auth. Imagen en multipart, campo file.', `curl -i -u ${cred} -F "file=@pruebas/IMG_2870.jpeg" ${base}/predict`],
+    ['POST', '/predict', 'Basic Auth. Imagen en multipart, campo file (guarda en SQLite).', `curl -i -u ${cred} -F "file=@pruebas/IMG_2870.jpeg" ${base}/predict`],
+    ['GET', '/history', 'Basic Auth. Historial persistente en SQLite (UI + curl).', `curl -i -u ${cred} ${base}/history`],
   ];
   $('endpoints-card').innerHTML = `<div class="card-title">Endpoints</div>` + eps.map(([m, path, d, cmd]) => `
     <div class="endpoint"><div class="top"><span class="method ${m === 'POST' ? 'post' : ''}">${m}</span><code class="path">${path}</code><span class="muted">${d}</span></div>
@@ -998,7 +1064,7 @@ function renderModel() {
       <li>Con el umbral de defecto (0.35) se escapa cerca de 4 de cada 10 defectos. Por eso existe “Por revisar”: con 0.12 se captura el 82%.</li>
       <li>No mide dimensiones: no hay referencia de escala px→mm. Se mantiene el calibrador.</li>
       <li>En CPU tarda unos 330 ms por foto: suficiente para una cabina de QA, no para inspección continua en banda.</li>
-      <li>El historial de esta interfaz se guarda en el navegador. En planta iría a una base de datos del servidor.</li>
+      <li>El historial se persiste en una base de datos SQLite local (<code>data/visia_history.db</code>) compartida entre la interfaz y los comandos <code>curl</code>; en planta se migraría a PostgreSQL.</li>
     </ul>`;
 }
 

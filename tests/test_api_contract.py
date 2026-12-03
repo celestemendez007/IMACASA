@@ -1,11 +1,12 @@
-"""Pruebas del contrato de la API VisIA (Entrega 2, Reto IMACASA — Estación PC12).
+"""Pruebas del contrato de la API VisIA y persistencia SQLite (Entrega 2, Reto IMACASA — PC12).
 
-16 pruebas ejecutadas contra el modelo ONNX real y las imágenes de pruebas/:
+19 pruebas ejecutadas contra el modelo ONNX real y las imágenes de pruebas/:
 - 1 prueba de GET /health público
 - 3 pruebas de GET /info (sin auth, auth inválida, auth válida)
 - 4 pruebas de errores en POST /predict (sin auth, auth inválida, vacío, corrupto)
 - 6 pruebas parametrizadas de contrato sobre las 6 imágenes de pruebas/
 - 2 pruebas de regresión con resultado conocido (IMG_2754 -> DEFECTO; IMG_5316 -> OK)
+- 3 pruebas de historial persistente en SQLite (GET /history, PATCH /history/{id}/qa, DELETE /history)
 """
 
 from __future__ import annotations
@@ -40,11 +41,16 @@ INVALID_AUTH = ("usuario_invalido", "clave_incorrecta")
 
 @pytest.fixture(scope="module")
 def client(tmp_path_factory: pytest.TempPathFactory) -> TestClient:
-    log_file = tmp_path_factory.mktemp("visia_logs") / "predicciones.jsonl"
+    tmp_dir = tmp_path_factory.mktemp("visia_runtime")
+    log_file = tmp_dir / "predicciones.jsonl"
+    db_file = tmp_dir / "visia_history.db"
     os.environ["VISIA_LOG_PATH"] = str(log_file)
+    os.environ["VISIA_DB_PATH"] = str(db_file)
     import api
 
     api.LOG_PATH = log_file
+    api.DB_PATH = db_file
+    api._init_db()
     return TestClient(api.app)
 
 
@@ -169,3 +175,50 @@ def test_regression_img_5316_ok(client: TestClient) -> None:
     assert data["verdict"] == "OK"
     assert data["status"] == "OK"
     assert data["detections"] == []
+
+
+def test_history_requires_auth(client: TestClient) -> None:
+    assert client.get("/history").status_code == 401
+    assert client.delete("/history").status_code == 401
+
+
+def test_history_persists_predictions_and_qa(client: TestClient) -> None:
+    pred = _post_sample(client, "IMG_2870.jpeg")
+    assert pred.status_code == 200
+    history_id = pred.json().get("history_id")
+    assert history_id
+
+    hist = client.get("/history?limit=50", auth=VALID_AUTH)
+    assert hist.status_code == 200
+    payload = hist.json()
+    assert payload["total"] >= 1
+    item = next((x for x in payload["items"] if x["id"] == history_id), None)
+    assert item is not None
+    assert item["file"] == "IMG_2870.jpeg"
+    assert item["source"] == "api"
+    assert item["verdict"] == "DEFECTO"
+    assert item["thumb"] and item["thumb"].startswith("data:image/jpeg;base64,")
+
+    qa_resp = client.patch(
+        f"/history/{history_id}/qa",
+        json={"status": "DEFECTO"},
+        auth=VALID_AUTH,
+    )
+    assert qa_resp.status_code == 200
+    assert qa_resp.json()["qa"]["status"] == "DEFECTO"
+
+    hist_after = client.get("/history?limit=50", auth=VALID_AUTH).json()
+    updated = next(x for x in hist_after["items"] if x["id"] == history_id)
+    assert updated["qa"]["status"] == "DEFECTO"
+    assert updated["qa"]["by"] == AUTH_USER
+
+
+def test_history_delete_clears_db(client: TestClient) -> None:
+    resp = client.delete("/history", auth=VALID_AUTH)
+    assert resp.status_code == 200
+    assert resp.json()["deleted"] >= 1
+
+    hist = client.get("/history", auth=VALID_AUTH)
+    assert hist.status_code == 200
+    assert hist.json()["total"] == 0
+    assert hist.json()["items"] == []

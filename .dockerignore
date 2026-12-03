@@ -10,6 +10,7 @@ runs
 errores_visuales*
 docs
 tests
+data
 logs
 *.pdf
 *.zip

@@ -62,13 +62,23 @@ Declaramos el alcance **`(c)` detección, clasificación y localización**: por 
 4. Filtrado de máscaras menores a `150 px` con asignación del estado de la pieza (`OK` / `Por revisar` / `Defecto`).
 5. Respuesta JSON según el contrato oficial (detallado en la [Sección 3.1](#31-arquitectura-del-backend-inference_servicepy-y-apipy)).
 
-### 1.2. Modelo Elegido: `YOLOv8s-seg`
+### 1.2. Modelo Elegido: `YOLOv8s-seg` (Justificación Técnica y Contexto IMACASA)
 
 Se seleccionó **YOLOv8s-seg** (Ultralytics `8.4.177`, **11.78M parámetros**, 85 capas fusionadas, `62.4 GFLOPs` a `800 × 800 px`) como modelo unificado de segmentación de instancias multi-clase [1, 2]:
 
-- **Un solo modelo unificado frente a tres redes separadas:** En una sola pasada predice simultáneamente cajas delimitadoras, clases, confidencias y máscaras poligonales para las 3 clases de defecto, evitando triplicar la latencia, la memoria VRAM/RAM y la complejidad operativa.
-- **Segmentación de instancias (`-seg`):** Permite medir el **área real en píxeles (`area_px`)** de cada defecto irregular (rebabas finas o manchas de flujo), habilitando un filtro geométrico contra falsos positivos diminutos en bordes y logotipos.
-- **Portabilidad *Edge*:** El modelo exportado a ONNX pesa solo **45.27 MB** y corre en CPU estándar sin requerir servidores en la nube.
+#### ¿Por qué es el modelo correcto técnicamente?
+- **Segmentación de instancias (`-seg`) frente a clasificación binaria o solo cajas (`bbox`):** Un clasificador `Pass/Fail` no indica qué defecto es ni dónde está, y una caja rectangular encierra demasiado fondo alrededor de defectos curvos o delgados (rebabas en el borde o líneas de desfase). **`YOLOv8s-seg`** entrega el **polígono exacto del defecto**, permitiendo medir el **área real en píxeles (`area_px`)** y aplicar un filtro geométrico (`>= 150 px`) contra falsos positivos diminutos en polvo, brillos o el relieve del logotipo `IMACASA`.
+- **Tamaño `s` (*small*, 11.78M parámetros) como punto óptimo:** Un modelo menor (`yolov8n-seg`) pierde sensibilidad en defectos sutiles negro-sobre-negro; modelos pesados (`m/l/x`, Mask R-CNN o Transformers) sobreajustan (*overfit*) con 571 imágenes y resultan lentos en CPU. Por su parte, los modelos *open-vocabulary* (`YOLO-World + MobileSAM`) fallaron en nuestro piloto (`0/3` en `Abolladura` y `Mal desbarbado`, encerrando el mango completo o la mano). `YOLOv8s-seg` entrenó cómodamente en 4 GB VRAM (`2.1 GB` pico) y pesa solo **`45.27 MB`** en ONNX.
+- **Un solo modelo unificado frente a tres redes separadas:** En una sola pasada (*single-stage*) predice cajas, clases, confidencias y máscaras para las 3 clases de defecto, evitando triplicar latencia, RAM y complejidad operativa.
+- **Resolución `800 × 800` validada frente a `640 × 640`:** Subir a `800 px` aportó **+19.6 pts** en `Box mAP@50` de `mal_desbarbado` y **+15.6 pts** en `Mask mAP@50` de `abolladura_mal_inyectado`, pasando de `0.333` a `0.425` en `test` (`0.585` a `0.673` en `val`) con `331.5 ms` en CPU.
+- **Clase `OK` como *background* (no etiquetada):** Las 319 fotos sanas entran con `.txt` vacío para enseñar a la red a ignorar texturas normales (rombos, remaches sanos, mangos negros y rojos), manteniendo solo `2.08%` de falsos positivos en rechazo automático (`conf >= 0.35`).
+
+#### ¿Por qué es el modelo correcto para el contexto de IMACASA (Estación PC12)?
+- **Diagnóstico accionable en la inyectora (no solo separar piezas malas):** Cada clase apunta directamente a una corrección en máquina: `mal_desbarbado` → ajustar desbarbado o desgaste de molde; `abolladura_mal_inyectado` → corregir presión, temperatura o enfriamiento de la inyectora; `desfase` → revisar cierre y alineación del molde.
+- **Se adapta al costo asimétrico de errores en manufactura:** En IMACASA es mucho más crítico un **Falso Negativo** (despachar un machete con rebaba cortante o remache dañado) que revisar una pieza dudosa. La confianza continua por región permite calibrar el **doble umbral (`0.12` / `0.35`)**: captura el **82.1%** de defectos mientras el **87.5%** de las piezas `OK` pasan automáticamente sin frenar la línea.
+- **Ejecución *Edge* / *offline* económica:** Exportado a **ONNX (`CPUExecutionProvider`)**, corre dentro de Docker en una mini PC i5 estándar o una Jetson Orin Nano (`USD 249`) en la LAN local sin depender de internet ni GPUs costosas, respondiendo en **`~0.33 s`** (`~3 piezas/s`), más rápido que la inspección manual en mesa de QA.
+- **Explicabilidad y mejora continua (*human-in-the-loop*):** Proyectar la máscara exacta sobre la foto en VisIA da confianza al inspector de QA y permite confirmar o corregir piezas `Por revisar` con un clic, guardando las etiquetas en la base de datos para reentrenamiento.
+- **Escalable a las 3 estaciones (PC12, PC10 y PC08):** La misma arquitectura `YOLOv8s-seg` + contrato `/predict` se replica en PC10 (reutilizando `desfase`) y PC08 sin cambiar VisIA ni el esquema de base de datos.
 
 ---
 
@@ -143,25 +153,44 @@ Flujo de Inferencia en Producción (Estación PC12):
 - **API unificada y contrato de entrega (`api.py`):** Envuelve `PC12InspectionService` implementando los endpoints oficiales del reto y sirviendo la interfaz web en el mismo origen (evitando errores de CORS):
   - `GET /health` *(público, sin autenticación)*: responde `200 OK` con `{"status": "ok"}`.
   - `GET /info` *(HTTP Basic Auth)*: sin credenciales devuelve `401 Unauthorized`; autenticado entrega equipo (`Camisas`), estación (`PC12`), versión (`1.0.0`), modo (`c`), modelo, clases, umbrales y `timestamp` UTC.
-  - `POST /predict` *(HTTP Basic Auth, multipart `file`)*: responde en **modo `c`** (detección + clasificación + localización) con `verdict` binario (`OK`/`DEFECTO`), `status` de 3 estados (`OK`/`POR_REVISAR`/`DEFECTO`), `confidence` (en piezas `OK` se reporta `1 - max(score)`), `detections` (`bbox [x, y, w, h]`, `score`, `label`, `status`, `area_px` y `polygon`), `image_size` e `inference_ms`. Por seguridad industrial (`VISIA_REVIEW_AS=DEFECTO`), una pieza `POR_REVISAR` nunca se aprueba automáticamente. Si se solicita `?preview=true`, adjunta un JPEG orientado en Base64 para mostrar fotos `.HEIC` en Chrome.
+  - `POST /predict` *(HTTP Basic Auth, `multipart/form-data`, campo `file`)*: responde en **modo `c`** (detección + clasificación + localización) con `verdict` binario (`OK`/`DEFECTO`), `status` de 3 estados (`OK`/`POR_REVISAR`/`DEFECTO`), `confidence` (en piezas `OK` se reporta `1 - max(score)`), `detections` (`bbox [x, y, w, h]`, `score`, `label`, `status`, `area_px` y `polygon`), `image_size`, `inference_ms`, `model_sha256`, `build` y `history_id`. Por seguridad industrial (`VISIA_REVIEW_AS=DEFECTO`), una pieza `POR_REVISAR` nunca se aprueba automáticamente. Además, **persiste automáticamente cada llamada** (tanto desde VisIA como desde `curl`) en la base de datos **SQLite (`data/visia_history.db`)** con su miniatura JPEG y en `logs/predicciones.jsonl`. Si se solicita `?preview=true`, adjunta un JPEG orientado en Base64 para mostrar fotos `.HEIC` en Chrome.
+  - `GET /history`, `PATCH /history/{id}/qa` y `DELETE /history` *(HTTP Basic Auth)*: consultan el historial persistente en SQLite (unificando pruebas de la UI y comandos `curl`), guardan las revisiones humanas de QA (*Es defecto* / *Está OK*) y permiten limpiar el historial previa confirmación.
   - `GET /` y `/samples`: sirven la interfaz VisIA (`ui/`) y las 6 imágenes de prueba (`pruebas/`).
 
-### 3.2. Ejecución en Docker
+### 3.2. Ejecución en Docker (con Persistencia de Historial)
 
 El servicio se empaqueta en una imagen Docker y corre como contenedor; incluye el código, el modelo ONNX, la interfaz web y todas sus dependencias, por lo que funciona igual en cualquier computadora con Docker. El `Dockerfile` del repositorio:
-1. Parte de `python:3.12-slim`.
+1. Parte de `python:3.12-slim` y recibe `ARG VISIA_BUILD` (expuesto como `ENV VISIA_BUILD`) para registrar el *commit* dentro del contenedor.
 2. Instala las librerías del sistema que necesita OpenCV (`libgl1`, `libglib2.0-0`).
 3. Instala PyTorch para CPU, porque la inferencia no usa GPU.
 4. Instala las dependencias de `requirements.txt`.
-5. Copia el proyecto y arranca Uvicorn en el puerto `8000`.
+5. Copia el proyecto, crea `/app/data` y `/app/logs` y arranca Uvicorn en el puerto `8000`.
 
 ```bash
 docker build -t imacasa-pc12:1.0.0 .
 docker run -d --name imacasa-pc12 --restart unless-stopped -p 8000:8000 \
+  -v visia_data:/app/data \
   -e AUTH_USER="imacasa" -e AUTH_PASS="<contrasena>" imacasa-pc12:1.0.0
 ```
 
-`--restart unless-stopped` reinicia el contenedor si se cae, `-p 8000:8000` publica su puerto en la computadora y las credenciales se pasan al contenedor al arrancarlo con `-e`.
+`--restart unless-stopped` reinicia el contenedor si se cae, `-p 8000:8000` publica su puerto en la computadora, `-v visia_data:/app/data` monta un volumen persistente para que la base de datos SQLite (`visia_history.db`) **no se borre al reiniciar o actualizar el contenedor**, y las credenciales se pasan con `-e`.
+
+### 3.2.1. Glosario Técnico de Seguridad, Credenciales, Headers y Tokens
+
+| Concepto | Nombre técnico exacto en el proyecto | Dónde se usa y función |
+| :--- | :--- | :--- |
+| Autenticación de la API | **HTTP Basic Auth** (`HTTPBasic` de FastAPI; no JWT ni API Key) | `api.py` (`require_auth`) y `ui/app.js` |
+| Cabecera de credenciales | **`Authorization: Basic <base64(user:pass)>`** | Peticiones a `/info`, `/predict` y `/history` |
+| Cabecera anti-popup en UI | **`X-VisIA-Client: web`** (suprime `WWW-Authenticate` en `401`) | `ui/app.js` → `api.py` (evita diálogo nativo del navegador) |
+| Comparación segura de clave | **`secrets.compare_digest()`** | `api.py` (evita *timing attacks*) |
+| Variables de entorno (API) | **`AUTH_USER`**, **`AUTH_PASS`**, **`VISIA_REVIEW_AS`**, **`VISIA_DB_PATH`**, **`VISIA_LOG_PATH`**, **`VISIA_BUILD`**, **`PC12_MODEL_PATH`** | Docker `-e` / PowerShell `$env:` |
+| Token de CI/CD para GHCR | **`secrets.GITHUB_TOKEN`** (permiso `packages: write`) | `.github/workflows/ci.yml` → publicación en `ghcr.io` |
+| Huella y trazabilidad | **`model_sha256`** (SHA-256 de `best_pc12_800.onnx`) + **`build`** (`GITHUB_SHA`) | Respuestas `/info`, `/predict`, SQLite y `logs/predicciones.jsonl` |
+| Formato de carga de imagen | **`multipart/form-data`** con campo **`file`** (`FormData` en JS) | `POST /predict` |
+| Persistencia de datos | **SQLite (`data/visia_history.db`)** + `sessionStorage` (`visia.session.v1`) y `localStorage` (`visia.server`, `visia.history.v1` en modo demo) | `api.py` (historial persistente) y `ui/app.js` |
+| Mismo origen / CORS | **`Same-Origin`** (`StaticFiles` montado en `/ui` y `/samples`) | `api.py` (API + UI en la misma URL del túnel sin errores CORS) |
+| Motor de inferencia | **ONNX Runtime** con **`CPUExecutionProvider`** (`opset=12`) | `inference_service.py` |
+| Túnel HTTPS público | **Cloudflare Quick Tunnel** (`cloudflared tunnel --url ...`, sin token) | Exposición pública cifrada con HTTPS/TLS automático |
 
 ### 3.3. Configuración del Túnel Público (Cloudflare Tunnel)
 
@@ -215,8 +244,8 @@ Las Figuras 6 a 8 muestran los módulos principales (las vistas *Historial* y *M
 
 - **Inicio de sesión real y salud del servicio:** Valida las credenciales directamente contra `GET /info` (HTTP Basic Auth), enviando la cabecera `X-VisIA-Client: web` para evitar ventanas emergentes nativas del navegador. Consulta `GET /health` cada 30 segundos mostrando un chip de estado en vivo (*Servicio en línea* / *Sin respuesta* / *Modo demo*).
 - **Vista *Inspeccionar*:** Carga de imágenes por arrastre, archivo, cámara del dispositivo o las 6 muestras de `pruebas/`. Las detecciones se dibujan sobre la foto en **SVG** con un color por clase: máscara, caja (sólida para `Defecto`, punteada para `Por revisar`) y etiqueta, cada una activable por separado, más zoom y visor del JSON de `/predict`.
-- **Humano en el bucle (*Revisión de QA*):** Ante piezas `Por revisar` (o para corregir cualquier veredicto), el inspector confirma con botones *Es defecto* / *Está OK*, registrando usuario y hora de revisión para futuros reentrenamientos.
-- **Vista *Historial* y exportación CSV:** Almacena hasta 120 inspecciones recientes en `localStorage` con miniaturas generadas en `<canvas>`, mostrando KPIs del turno (total, `%` con defecto, pendientes de confirmar y latencia media), gráfico de barras por tipo de defecto, filtros combinables (estación, fechas, defecto y veredicto), modal de detalle y exportación a CSV compatible con Excel (UTF-8 con BOM).
+- **Humano en el bucle (*Revisión de QA*):** Ante piezas `Por revisar` (o para corregir cualquier veredicto), el inspector confirma con botones *Es defecto* / *Está OK*, enviando `PATCH /history/{id}/qa` para persistir usuario, estado y hora de revisión directamente en la base de datos SQLite para futuros reentrenamientos.
+- **Vista *Historial* persistente (SQLite) y exportación CSV:** Sincroniza automáticamente con `GET /history` la base de datos SQLite del servidor (`data/visia_history.db`, con botón *Actualizar*), mostrando **tanto las inspecciones realizadas desde la interfaz web como las ejecutadas por `curl`/API** sin que se borren al cerrar el navegador o reiniciar el servicio (usando `localStorage` solo como respaldo en *Modo demo*). Incluye miniaturas con polígonos SVG, KPIs del turno (total, `%` con defecto, pendientes de confirmar y latencia media), gráfico de barras por tipo de defecto, filtros combinables (estación, fechas, defecto y veredicto), modal de detalle con origen (`UI web` / `API / curl`) y exportación a CSV compatible con Excel (UTF-8 con BOM).
 - **Vistas *Estaciones* y *Modelo y servicio*:** Presenta la arquitectura multi-estación (`PC12` conectada; `PC08` y `PC10` planificadas bajo el mismo contrato `/predict` con desambiguación de `desfase`), estado en tiempo real, comandos `curl` copiables, métricas oficiales, tabla de umbrales y limitaciones del prototipo.
 
 <p align="center">
@@ -277,7 +306,7 @@ Proponemos una **cabina fija de inspección en la mesa de QA de PC12**: el inspe
 El repositorio incluye el workflow `.github/workflows/ci.yml` de GitHub Actions, que corre en cada `push` y `pull request`:
 
 1. **Linter:** `ruff` revisa errores de sintaxis y nombres no definidos.
-2. **Pruebas del contrato (`tests/test_api_contract.py`, 16 pruebas con el modelo real y las imágenes de `pruebas/`):** `/health` público; `/info` con `401` sin credenciales o con credenciales incorrectas y `200` con ellas; `/predict` con `401` y `400` en los casos de error; formato del contrato en las 6 imágenes; y dos casos de regresión con resultado conocido (`IMG_2754 → DEFECTO` por `mal_desbarbado`; `IMG_5316 → OK`).
+2. **Pruebas del contrato e historial (`tests/test_api_contract.py`, 19 pruebas con el modelo real y las imágenes de `pruebas/`):** `/health` público; `/info` con `401` sin credenciales o con credenciales incorrectas y `200` con ellas; `/predict` con `401` y `400` en los casos de error; formato del contrato en las 6 imágenes; dos casos de regresión con resultado conocido (`IMG_2754 → DEFECTO` por `mal_desbarbado`; `IMG_5316 → OK`); y 3 pruebas de persistencia en SQLite (`GET /history`, `PATCH /history/{id}/qa`, `DELETE /history`).
 3. **Imagen Docker:** se construye, se levanta y se prueban `/health`, `/info` y `/predict` contra el contenedor.
 4. **Publicación:** en `main`, la imagen se sube a GitHub Container Registry etiquetada con el commit.
 
@@ -286,7 +315,7 @@ El repositorio incluye el workflow `.github/workflows/ci.yml` de GitHub Actions,
 ### 7.2. Versionado y Reproducibilidad
 
 - **Modelo (implementado):** cada respuesta de `/predict` y de `/info` incluye `model_sha256` (huella del archivo de pesos) y `build` (commit de la imagen Docker). Dado un veredicto, se sabe exactamente qué modelo lo produjo.
-- **Registro de predicciones (implementado):** cada inspección se guarda como una línea JSON en `logs/predicciones.jsonl` con fecha, usuario, estado, confianza, clases, latencia y versión del modelo.
+- **Registro persistente de predicciones (implementado):** cada inspección se guarda simultáneamente en la base de datos **SQLite (`data/visia_history.db`)** —consultable desde VisIA y `GET /history` con revisiones QA— y como una línea JSON en `logs/predicciones.jsonl` con fecha, usuario, estado, confianza, clases, latencia y versión del modelo.
 - **Datos (propuesto):** **DVC** versiona `dataset_yolo/`; el archivo `dataset_yolo.dvc` queda en Git y los datos en un remoto (NAS de planta).
 - **Registro de modelos (propuesto):** **MLflow** guarda cada entrenamiento con hiperparámetros, métricas, versión de datos de DVC y archivo ONNX; el *model registry* marca la versión de producción (*champion*).
 
@@ -443,28 +472,31 @@ uvicorn api:app --host 0.0.0.0 --port 8000
 cloudflared tunnel --url http://localhost:8000
 ```
 
-### Con Docker
+### Con Docker (con volumen persistente para el historial SQLite)
 
 ```bash
 docker build -t imacasa-pc12:1.0.0 .
-docker run -d --name imacasa-pc12 -p 8000:8000 -e AUTH_USER=imacasa -e AUTH_PASS=Camisas2026 imacasa-pc12:1.0.0
+docker run -d --name imacasa-pc12 --restart unless-stopped -p 8000:8000 \
+  -v visia_data:/app/data \
+  -e AUTH_USER=imacasa -e AUTH_PASS=Camisas2026 imacasa-pc12:1.0.0
 cloudflared tunnel --url http://localhost:8000
 ```
 
-### Pruebas del contrato (las mismas que corre GitHub Actions)
+### Pruebas del contrato e historial (las mismas que corre GitHub Actions)
 
 ```bash
 pip install pytest httpx
-pytest -q tests/
+python -m pytest -q tests/
 ```
 
-### Verificación con `curl` (`$URL` es la dirección del túnel)
+### Verificación con `curl` (`$URL` es la dirección del túnel o `http://localhost:8000`)
 
 ```bash
 curl -i $URL/health
 curl -i $URL/info                                                      # 401 sin credenciales
 curl -i -u imacasa:Camisas2026 $URL/info                               # 200
 curl -i -u imacasa:Camisas2026 -F "file=@pruebas/IMG_2754.jpeg" $URL/predict
+curl -i -u imacasa:Camisas2026 $URL/history                            # Historial persistente en SQLite
 ```
 
 La interfaz VisIA queda disponible en `$URL/ui`.

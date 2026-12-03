@@ -36,7 +36,7 @@ jobs:
       - name: Ejecutar linter (ruff)
         run: ruff check --select E9,F63,F7,F82 api.py inference_service.py tests/
 
-      - name: Ejecutar 16 pruebas del contrato de la API
+      - name: Ejecutar pruebas del contrato e historial SQLite (19 pruebas)
         env:
           PYTHONPATH: .
           AUTH_USER: imacasa
@@ -92,6 +92,9 @@ jobs:
           curl -sf -u imacasa:Camisas2026 \
             -F "file=@pruebas/IMG_2870.jpeg" \
             http://localhost:8000/predict | grep -Eq '"verdict"[[:space:]]*:[[:space:]]*"DEFECTO"'
+
+          curl -sf -u imacasa:Camisas2026 \
+            http://localhost:8000/history | grep -Eq '"IMG_2870\.jpeg"'
 
       - name: Detener contenedor de prueba
         if: always()

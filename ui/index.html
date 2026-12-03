@@ -147,8 +147,9 @@
     <!-- ======================================================== HISTORIAL -->
     <section class="view" id="view-history">
       <div class="page-head">
-        <div><h2>Historial</h2><p>Inspecciones guardadas en este navegador</p></div>
+        <div><h2>Historial</h2><p id="history-sub">Inspecciones guardadas en la base de datos SQLite del servidor</p></div>
         <div style="display:flex;gap:8px">
+          <button class="btn sm" id="history-refresh">Actualizar</button>
           <button class="btn sm" id="history-export">Exportar CSV</button>
           <button class="btn sm ghost" id="history-clear">Borrar historial</button>
         </div>
