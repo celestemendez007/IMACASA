@@ -22,9 +22,9 @@
 | :--- | :---: | :--- |
 | **Servicio de inferencia en Docker (API)** | **20** | [Sección 3](#3-servicio-de-inferencia-api-fastapi-docker-y-túnel-público) + [Anexos A, B, D](#anexo-a-guía-de-reproducción) · `api.py`, `inference_service.py`, `Dockerfile`, `.dockerignore`, contrato modo `c`, HTTP Basic Auth, SQLite persistente y Cloudflare Tunnel probado en vivo. |
 | **Demo del modelo de visión** | **15** | [Secciones 1–2](#1-alcance-del-detector-modelo-y-pipeline-de-inferencia) y [4](#4-interfaz-de-usuario-web-visia) + [Anexos F–I](#anexo-f-construcción-del-dataset-adquisición-curación-y-eda) · Alcance modo `(c)` justificado técnica e industrialmente, pipeline de 5 pasos, casos reales `OK`/`Defecto` con JSON y máscaras, y análisis honesto de fallas y brecha `val→test`. |
-| **Prácticas MLOps (CI/CD + reentrenamiento)** | **20** | [Sección 7](#7-prácticas-de-mlops) · `.github/workflows/ci.yml` en verde (`ruff` + **19 pruebas** `pytest` + build/smoke test Docker + publicación GHCR), `model_sha256`/`build`, SQLite + `logs/predicciones.jsonl`, DVC/MLflow, política de reentrenamiento *champion/challenger*, análisis de deriva y *blue/green* + rollback. |
-| **Plan de desarrollo a 6 meses** | **15** | [Sección 8](#8-plan-de-desarrollo-a-6-meses) · Hoja de ruta mes a mes con compuertas G1–G3, hardware cotizado, CAPEX/OPEX, necesidades de IMACASA, evolución técnica, riesgos y paso demo → piloto en sombra → producción asistida. |
-| **Esquema de implementación en planta** | **10** | [Sección 6](#6-esquema-de-implementación-en-planta) · Bosquejo lateral de cabina PC12, tabla operativa, ergonomía, cálculo óptico (`~0.10 mm/px`) y comparativa frente a app móvil y banda transportadora. |
+| **Prácticas MLOps (CI/CD + reentrenamiento)** | **20** | [Sección 7](#7-prácticas-de-mlops) · `.github/workflows/ci.yml` en GitHub Actions (`ruff` + **19 pruebas** `pytest` + build/smoke test Docker + publicación GHCR), `model_sha256`/`build`, SQLite + `logs/predicciones.jsonl`, DVC/MLflow, política de reentrenamiento *champion/challenger*, análisis de deriva y *blue/green* + rollback. |
+| **Plan de desarrollo a 6 meses** | **15** | [Sección 8](#8-plan-de-desarrollo-a-6-meses) · Hoja de ruta mes a mes con compuertas G1–G3, hardware de bajo costo cotizado (`≈ USD 700–1,000` por estación) con plan B industrial, CAPEX/OPEX, necesidades de IMACASA, evolución técnica, riesgos y paso demo → piloto en sombra → producción asistida. |
+| **Esquema de implementación en planta** | **10** | [Sección 6](#6-esquema-de-implementación-en-planta) · Bosquejo lateral de cabina PC12, tabla operativa, ergonomía, cálculo óptico (`~0.09 mm/px` en la foto y su límite al reducir a `800 px`) y comparativa frente a app móvil y banda transportadora. |
 | **Estimación de datos para producción** | **10** | [Sección 9](#9-datos-cuántas-imágenes-para-producción) · Referencias Ultralytics/MVTec AD, cálculo estadístico de `test`, Tabla 8 por defecto, conversión a ~1,650 machetes físicos + 50 de calibración, división por machete y estrategia de *Active Learning* contra desbalance. |
 | **Arquitectura e integración de las 3 estaciones** | **5** | [Sección 5](#5-arquitectura-e-integración-de-las-tres-estaciones) · Flujo completo PC12 + PC10 + PC08 en nodos *edge*, servidor central, esquema SQLite → PostgreSQL, clase compartida `desfase` y UI VisIA multi-estación con tablero interactivo. |
 | **Calidad del reporte y repositorio** | **5** | Tabla de contenidos navegable, 31 figuras verificadas, glosario técnico exacto, guía de reproducción, estructura del repo y 12 referencias IEEE. |
@@ -86,12 +86,12 @@ Se seleccionó **YOLOv8s-seg** (Ultralytics `8.4.177`, **11.78M parámetros**, 8
 - **Tamaño `s` (*small*, 11.78M parámetros) como punto óptimo:** Un modelo menor (`yolov8n-seg`) pierde sensibilidad en defectos sutiles negro-sobre-negro; modelos pesados (`m/l/x`, Mask R-CNN o Transformers) sobreajustan (*overfit*) con 571 imágenes y resultan lentos en CPU. Por su parte, los modelos *open-vocabulary* (`YOLO-World + MobileSAM`) fallaron en nuestro piloto (`0/3` en `Abolladura` y `Mal desbarbado`, encerrando el mango completo o la mano). `YOLOv8s-seg` entrenó cómodamente en 4 GB VRAM (`2.1 GB` pico) y pesa solo **`45.27 MB`** en ONNX.
 - **Un solo modelo unificado frente a tres redes separadas:** En una sola pasada (*single-stage*) predice cajas, clases, confidencias y máscaras para las 3 clases de defecto, evitando triplicar latencia, RAM y complejidad operativa.
 - **Resolución `800 × 800` validada frente a `640 × 640`:** Subir a `800 px` aportó **+19.6 pts** en `Box mAP@50` de `mal_desbarbado` y **+15.6 pts** en `Mask mAP@50` de `abolladura_mal_inyectado`, pasando de `0.333` a `0.425` en `test` (`0.585` a `0.673` en `val`) con `331.5 ms` en CPU.
-- **Clase `OK` como *background* (no etiquetada):** Las 319 fotos sanas entran con `.txt` vacío para enseñar a la red a ignorar texturas normales (rombos, remaches sanos, mangos negros y rojos), manteniendo solo `2.08%` de falsos positivos en rechazo automático (`conf >= 0.35`).
+- **Clase `OK` como *background* (no etiquetada):** Las 321 fotos sanas (319 originales + 2 que quedaron sin polígono válido, ver [Anexo H](#anexo-h-división-del-dataset-y-entrenamiento)) entran con `.txt` vacío para enseñar a la red a ignorar texturas normales (rombos, remaches sanos, mangos negros y rojos), manteniendo solo `2.08%` de falsos positivos en rechazo automático (`conf >= 0.35`).
 
 #### ¿Por qué es el modelo correcto para el contexto de IMACASA (Estación PC12)?
 - **Diagnóstico accionable en la inyectora (no solo separar piezas malas):** Cada clase apunta directamente a una corrección en máquina: `mal_desbarbado` → ajustar desbarbado o desgaste de molde; `abolladura_mal_inyectado` → corregir presión, temperatura o enfriamiento de la inyectora; `desfase` → revisar cierre y alineación del molde.
 - **Se adapta al costo asimétrico de errores en manufactura:** En IMACASA es mucho más crítico un **Falso Negativo** (despachar un machete con rebaba cortante o remache dañado) que revisar una pieza dudosa. La confianza continua por región permite calibrar el **doble umbral (`0.12` / `0.35`)**: captura el **82.1%** de defectos mientras el **87.5%** de las piezas `OK` pasan automáticamente sin frenar la línea.
-- **Ejecución *Edge* / *offline* económica:** Exportado a **ONNX (`CPUExecutionProvider`)**, corre dentro de Docker en una mini PC i5 estándar o una Jetson Orin Nano (`USD 249`) en la LAN local sin depender de internet ni GPUs costosas, respondiendo en **`~0.33 s`** (`~3 piezas/s`), más rápido que la inspección manual en mesa de QA.
+- **Ejecución *Edge* / *offline* económica:** Exportado a **ONNX (`CPUExecutionProvider`)**, corre dentro de Docker en una mini PC i5 reacondicionada (`≈ USD 265–295`) en la LAN local sin depender de internet ni GPUs costosas, respondiendo en **`~0.33 s`** (`~3 piezas/s`), más rápido que la inspección manual en mesa de QA.
 - **Explicabilidad y mejora continua (*human-in-the-loop*):** Proyectar la máscara exacta sobre la foto en VisIA da confianza al inspector de QA y permite confirmar o corregir piezas `Por revisar` con un clic, guardando las etiquetas en la base de datos para reentrenamiento.
 - **Escalable a las 3 estaciones (PC12, PC10 y PC08):** La misma arquitectura `YOLOv8s-seg` + contrato `/predict` se replica en PC10 (reutilizando `desfase`) y PC08 sin cambiar VisIA ni el esquema de base de datos.
 
@@ -128,6 +128,8 @@ Para resolver el compromiso clásico entre `FPR` y `FNR` sin sacrificar calidad 
 - **Bajo sobre-rechazo automático:** En `defect_conf = 0.35`, el sistema rechaza automáticamente el **61.5%** de los defectos con apenas **2.08% de FPR** (1 de 48 piezas `OK`; `0.00%` en `0.45`).
 - **Alta captura combinada:** Con la banda intermedia **"Por revisar"** (`0.12 <= conf < 0.35`), el **FNR se redujo de 33.33% a 17.95%**, elevando la **captura total de defectos a 82.1%** mientras el **87.5% de las piezas buenas (42/48)** pasan de forma completamente automática como `OK`.
 - **Latencia en borde:** **39.5 ms** promedio en GPU RTX 3050 Ti (`P50: 39.6 ms`, `P95: 54.3 ms`) y **331.5 ms** en CPU i5 con ONNX Runtime (`P50: 313.5 ms`, `P95: 425.0 ms`, `~3 piezas/s`).
+
+> **Nota metodológica (honestidad sobre los umbrales):** los umbrales `0.12` y `0.35` se eligieron con el barrido de la Tabla 1, que se hizo sobre `test`, el mismo conjunto en el que se reportan. Por eso el `82.1%` de captura y el `2.08%` de FPR pueden ser algo optimistas: el umbral quedó ajustado a esas 87 fotos y con fotos nuevas el resultado puede bajar un poco. El efecto es acotado (solo se eligieron 2 valores entre 5 candidatos), pero el procedimiento correcto es otro, y es el que adopta la versión 2: **los umbrales se calibran sobre `val`** y **`test` queda congelado solo para la medición final** y para la compuerta *champion/challenger* ([Sección 7.3](#73-política-de-reentrenamiento)).
 
 | (a) Curva Precision-Recall de máscaras por clase (`val`) | (b) Matriz de confusión normalizada (`val`) |
 | :---: | :---: |
@@ -244,7 +246,7 @@ El flujo de cada petición es: `Internet → Cloudflare → túnel → contenedo
 
 Las cuatro pruebas que se ejecutarán en vivo durante la presentación se corrieron contra el contenedor Docker del servicio publicado por Cloudflare Tunnel el 2 de diciembre de 2026 (Figuras 3 a 5): `/health` responde `200` sin credenciales, `/info` rechaza con `401` sin credenciales y responde `200` con ellas, y `/predict` devuelve el contrato completo en modo `c`. Para `pruebas/IMG_2870.jpeg` el servicio detectó dos regiones de `mal_desbarbado` (confianzas `0.9146` y `0.5236`).
 
-**Tabla 2:** Pruebas de la entrega sobre `https://href-calculators-firewall-technologies.trycloudflare.com`.
+**Tabla 2:** Pruebas de la entrega sobre `https://href-calculators-firewall-technologies.trycloudflare.com` (URL del túnel activa el 2 de diciembre de 2026). Las URLs de Cloudflare Quick Tunnel cambian cada vez que se reinicia `cloudflared`; la URL vigente para la presentación es la de la portada.
 
 | Prueba | Esperado | Obtenido |
 | :--- | :--- | :--- |
@@ -336,18 +338,21 @@ Proponemos una **cabina fija de inspección en la mesa de QA de PC12**: el inspe
 | :--- | :--- |
 | **Quién lo opera** | El inspector de QA de PC12; el supervisor de calidad revisa el historial desde la oficina. |
 | **Dónde** | Mesa de QA junto a la inyectora, donde hoy se revisan las cachas a mano. |
-| **Con qué dispositivo** | Cabina con cámara industrial, nodo *edge* con Docker y monitor o tablet a la altura de la vista. |
+| **Con qué dispositivo** | Cabina con cámara USB de 8 MP con lente de enfoque manual, mini PC (*nodo edge*) con Docker y monitor o tablet a la altura de la vista. |
 | **Cómo se captura** | Cuna con tope fijo: la pieza siempre queda en la misma posición y escala. El pedal dispara la cámara con luz difusa y luz rasante. |
 | **Cómo se muestra el veredicto** | `OK` en verde, `Por revisar` en amarillo y `Defecto` en rojo, con la máscara sobre la foto. En `Por revisar` el inspector confirma con un toque. |
-| **Cómo se conecta** | Cámara por GigE al nodo *edge*; el nodo llama a `/predict` en local y envía el resultado al servidor central por la LAN. |
+| **Cómo se conecta** | Cámara por USB al nodo *edge* (cable de menos de 5 m: la mini PC va junto a la cabina); el nodo llama a `/predict` en local y envía el resultado al servidor central por la LAN. |
 
 - **Ergonomía y operación:** La boca frontal abierta permite entrar con la mano sin levantar la pieza; el pedal deja las dos manos libres; el monitor queda a la altura de la vista. La cabina opaca y el fondo negro mate eliminan las dos causas de error del análisis visual ([Sección 2.3](#23-análisis-visual-de-errores-error-analysis)): residuos sobre la mesa y marcas de bajo contraste sin luz rasante.
-- **Dimensionamiento óptico de la cabina:** Con la cámara **Basler ace 2 de 5 MP** (`2592 × 1944 px`), lente de `8 mm` a `40 cm` de altura y campo visual de `~25 cm` (cubriendo holgadamente todo el mango de `~14–16 cm` + margen de hoja), la resolución espacial efectiva es de **`~0.10 mm/píxel`**. Esto implica que una rebaba crítica de `0.5 mm × 3 mm` abarca `~150 px²`, alineándose exactamente con nuestro filtro geométrico `min_mask_area_px = 150` y eliminando la pérdida de detalle que hoy ocurre con fotos de celular.
+- **Dimensionamiento óptico de la cabina y su límite real:**
+  - **En la foto original:** la cámara USB de 8 MP (`3264 × 2448 px`, sensor de `~4.6 mm` de ancho) con lente de `6 mm` a `40 cm` de altura cubre un campo de `~4.6 × 400 / 6 ≈ 30 × 23 cm` (todo el mango de `~14–16 cm` más margen de hoja), es decir **`~0.09 mm/píxel`**. Una rebaba crítica de `0.5 mm × 3 mm` ocupa `~5 × 32 ≈ 170 px²`, del orden del filtro `min_mask_area_px = 150`, que se aplica sobre la máscara reescalada a la foto original.
+  - **Lo que ve el modelo:** antes de la inferencia la foto se reduce a `800 px` en su lado largo, así que el campo de `30 cm` queda en **`~0.38 mm/píxel`** y esa misma rebaba de `0.5 mm` mide **`~1.3 px`** de grosor: casi invisible para la red. Es la misma causa de la mejora de `+19.6 pts` en `mal_desbarbado` al pasar de `640` a `800` ([Sección 2.4](#24-análisis-profundo-brecha-val--test-matriz-de-costos-y-comportamiento-por-clase)).
+  - **Cómo se aprovecha la resolución de la cámara:** la cuna con tope deja la cacha siempre en la misma zona de la imagen, así que se puede **recortar solo la cacha (ROI de `~16 cm`) antes de reducir a `800 px`**, lo que da `~0.2 mm/píxel` (rebaba de `0.5 mm` ≈ `2.5 px`), o **inferir por mosaicos** (*tiling*) en las zonas de borde donde aparecen las rebabas. Este recorte forma parte del modelo v2 ([Sección 8.3](#83-siguientes-pasos-del-modelo-y-la-infraestructura)).
 - **Análisis comparativo de alternativas de estación:**
 
 | Alternativa | Repetibilidad óptica | Tiempo de ciclo | Impacto en línea PC12 | Costo estimado | Decisión |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Cabina fija en mesa QA (Elegida)** | **Alta** (distancia, ángulo y luz constantes) | `< 1 s` (pedal + manos libres) | Nulo (se integra en la mesa QA actual) | Medio (`USD 2.5–4.2k`) | **Seleccionada:** elimina las dos causas raíz de error sin alterar el flujo de trabajo. |
+| **Cabina fija en mesa QA (Elegida)** | **Alta** (distancia, ángulo y luz constantes) | `< 1 s` (pedal + manos libres) | Nulo (se integra en la mesa QA actual) | Bajo (`≈ USD 0.7–1k`) | **Seleccionada:** elimina las dos causas raíz de error sin alterar el flujo de trabajo. |
 | App móvil / tablet manual | Baja (varía distancia, ángulo y reflejos) | `5–8 s` por pieza | Alto (ocupa ambas manos) | Bajo | Descartada: repite los fallos del demo y fatiga al operador. |
 | Estación en línea sobre banda | Media-Alta (requiere *trigger* + *line-scan*) | `< 0.2 s` | Muy alto (obra mecánica y PLC) | Alto (`> USD 12k`) | Descartada en fase 1: PC12 ya inspecciona pieza por pieza en mesa. |
 
@@ -424,7 +429,7 @@ El plan lleva el demo a producción asistida en PC12 en cuatro meses, con tres c
 
 | Mes | Entregables | Compuerta / criterio |
 | :---: | :--- | :--- |
-| **1** | Cabina instalada en PC12; protocolo de captura con cámara industrial; inicio de captura. | **G1:** 50 fotos de prueba con luz uniforme y la pieza siempre en la misma posición. |
+| **1** | Cabina instalada en PC12; protocolo de captura con la cámara fija de la cabina; inicio de captura. | **G1:** 50 fotos de prueba con luz uniforme y la pieza siempre en la misma posición. |
 | **2** | Dataset v2 capturado en la cabina y etiquetado ([Sección 9](#9-datos-cuántas-imágenes-para-producción)); criterios de defecto escritos con QA de IMACASA. | Dataset v2 versionado en DVC y dividido por machete. |
 | **3** | Modelo v2 con imágenes de la cabina; umbrales recalibrados; base central, DVC, MLflow y monitoreo funcionando. | **G2:** el modelo v2 supera al v1 en el `test` fijo (compuerta de la [Sección 7](#7-prácticas-de-mlops)). |
 | **4** | Piloto en sombra: el modelo sugiere y QA decide, en al menos 500 piezas reales. | **G3:** captura `>= 90%` y rechazo automático de piezas buenas `<= 3%`. |
@@ -432,22 +437,23 @@ El plan lleva el demo a producción asistida en PC12 en cuatro meses, con tres c
 
 ### 8.1. Hardware Recomendado por Estación
 
-**Tabla 6:** Hardware por estación. *Los rangos marcados como estimados no tienen cotización y deben confirmarse con proveedores locales.*
+**Tabla 6:** Hardware por estación (opción de bajo costo). Precios de lista en tiendas en línea, diciembre de 2026, sin envío ni impuestos; los rangos marcados como estimados no tienen cotización y deben confirmarse con proveedores locales.
 
 | Componente | Recomendación | Rango de referencia |
 | :--- | :--- | :--- |
-| **Cámara** | Basler ace 2 `a2A2590-22gmPRO`: de área, 5 MP, obturador global, GigE [9] | `EUR 379` (lista del fabricante) |
-| **Lente** | Basler `C23-0824-5M`, 8 mm: campo de unos 25 cm a 40 cm de altura [10] | `USD 136` |
-| **Iluminación** | 2 barras LED difusas de 300 mm + 1 barra rasante a `15–20°` [11] | `USD 435–843` por barra |
-| **Cómputo *edge*** | Jetson Orin Nano Super (8 GB) [12], o mini PC x86 con CPU tipo i5 como el de las pruebas (`331.5 ms/pieza`) | `USD 249` (Jetson); mini PC: estimado `USD 500–800` |
-| **Cabina y cuna** | Perfil de aluminio, panel negro mate, cuna con tope y regla | Estimado `USD 200–400` |
-| **Pedal, monitor y red** | Pedal de disparo, monitor o tablet, switch con PoE | Estimado `USD 200–400` |
+| **Cámara** | Cámara USB de 8 MP (Sony IMX179, `3264 × 2448 px`, UVC compatible con OpenCV) con lente M12 de enfoque manual de `6 mm` [11] | `USD 65–90` |
+| **Iluminación** | 3 barras LED blancas genéricas para visión (2 difusas + 1 rasante a `15–20°`) con fuente de 12/24 V [13] | `USD 100–150` (las 3) |
+| **Cómputo *edge*** | Mini PC reacondicionada (Dell OptiPlex Micro, Core i5-8500T, 16 GB RAM, SSD) [12]: la misma clase de CPU con la que medimos `331.5 ms/pieza` | `USD 265–295` |
+| **Cabina, cuna, pedal, monitor y red** | Perfil de aluminio, panel negro mate, cuna con tope y regla, pedal de disparo, monitor pequeño y switch | Estimado `USD 250–450` |
+| **Servidor de planta** (uno para las 3 estaciones) | PC de oficina con disco grande para PostgreSQL, fotos, DVC y MLflow | Estimado `USD 300–500` |
 
-> La cámara tiene un plazo de entrega de unas tres semanas, por eso su compra es lo primero del mes 1.
+**Por qué basta una cámara USB y no una industrial:** lo que encarece una cámara industrial es sobre todo el obturador global, que congela piezas en movimiento (por ejemplo, sobre una banda). En la cabina la cacha está quieta en la cuna, así que una cámara de obturador *rolling* da la misma imagen. Además, el modelo reduce la foto a `800 px`, por lo que 8 MP ya sobran; lo que mejora el resultado es que **todas las fotos salgan iguales** (misma distancia, luz y enfoque), y eso lo dan la cabina, la cuna y el lente de enfoque manual. El modelo v1 ya se entrenó con fotos de celular, que usan la misma clase de sensor. **Lo que se cede:** sensor más pequeño (más ruido con poca luz, compensado con las barras LED), compresión USB 2.0 (puede perder algo de detalle fino), menor robustez industrial y cable de máximo `~5 m`; además, hay que fijar por software la exposición y el balance de blancos para que no cambien entre fotos.
+
+**Plan B (si el piloto muestra que la cámara USB no capta rebabas muy finas):** cambiar solo la cámara por una industrial GigE de 5 MP con obturador global, por ejemplo Hikrobot `MV-CA050-10GM` (`≈ EUR 280–300`) [14] o Basler ace 2 `a2A2590-22gmPRO` (`EUR 379`) [9], con lente C-mount de `8 mm` (`USD 136`) [10]. El resto del sistema (cabina, luz, mini PC, servicio) no cambia.
 
 **Estimación de inversión (CAPEX / OPEX) y retorno operativo:**
-- **CAPEX estimado por estación completa:** **`USD 2,500 – 4,200`** (combinando Basler ace 2 + lente `8 mm` + 3 barras LED + Jetson Orin Nano Super o mini PC i5 + cabina/cuna/pedal/PoE).
-- **OPEX recurrente en nube:** **`USD 0/mes`** — al ejecutar ONNX Runtime / TensorRT 100% *on-premise* en nodos *edge* dentro de la LAN de IMACASA con herramientas *open-source* (Docker, FastAPI, PostgreSQL, DVC, MLflow), no existen costos por llamada de API ni licencias de visión propietarias.
+- **CAPEX estimado por estación completa:** **`≈ USD 700 – 1,000`** (cámara USB + 3 barras LED + mini PC reacondicionada + cabina, cuna, pedal, monitor y red). **Tres estaciones con servidor de planta:** **`≈ USD 2,400 – 3,500`**. Con el plan B, cada estación sube unos `USD 300–450`.
+- **OPEX recurrente en nube:** **`USD 0/mes`** — al ejecutar ONNX Runtime 100% *on-premise* en nodos *edge* dentro de la LAN de IMACASA con herramientas *open-source* (Docker, FastAPI, PostgreSQL, DVC, MLflow), no existen costos por llamada de API ni licencias de visión propietarias.
 - **Palancas de retorno para IMACASA:** (1) reducción directa de reclamos y devoluciones por escapes de rebabas/abolladuras; (2) liberación de carga repetitiva del inspector de QA (más del `80%` de piezas resueltas automáticamente); (3) detección temprana de desgaste del molde monitoreando la tendencia del área media de defecto (`area_px`) en el tablero PC12; y (4) reutilización de la misma plataforma VisIA y servidor central al expandir a PC10 y PC08.
 
 ### 8.2. Qué Necesitamos de IMACASA
@@ -459,11 +465,11 @@ El plan lleva el demo a producción asistida en PC12 en cuatro meses, con tres c
 
 ### 8.3. Siguientes Pasos del Modelo y la Infraestructura
 
-- **Reentrenar con imágenes de la cabina:** pasar de celular a cámara industrial es un cambio de dominio; el modelo v1 es punto de partida, no modelo final.
-- **Recorte de la cacha (ROI) o inferencia por mosaicos** para no perder resolución en rebabas finas.
+- **Reentrenar con imágenes de la cabina:** pasar de fotos de celular a la cámara fija de la cabina es un cambio de dominio; el modelo v1 es punto de partida, no modelo final.
+- **Recorte de la cacha (ROI) o inferencia por mosaicos** para no perder resolución en rebabas finas: con el recorte, la rebaba de `0.5 mm` pasa de `~1.3 px` a `~2.5 px` en la entrada del modelo ([Sección 6](#6-esquema-de-implementación-en-planta)).
 - **Aprendizaje activo:** priorizar el etiquetado de las piezas `Por revisar`, que son las que más enseñan al modelo.
 - **Segunda opinión con detección de anomalías** (`PatchCore` entrenado solo con piezas `OK`) para avisar de defectos fuera de las tres clases.
-- **Infraestructura *edge*:** Docker y ONNX Runtime en CPU x86 con al menos 4 núcleos y 8 GB de RAM; en Jetson, exportar a TensorRT. PostgreSQL, NAS/MinIO, DVC y MLflow corren en el servidor de planta; la nube no es necesaria.
+- **Infraestructura *edge*:** Docker y ONNX Runtime en CPU x86 con al menos 4 núcleos y 8 GB de RAM (la mini PC reacondicionada de la Tabla 6 cumple con 6 núcleos y 16 GB). PostgreSQL, NAS/MinIO, DVC y MLflow corren en el servidor de planta; la nube no es necesaria.
 
 ### 8.4. Riesgos y Mitigaciones
 
@@ -509,7 +515,7 @@ Estimar un `FPR` de `2%` con margen de `±1.5` puntos requiere `n ≈ 335` imág
 - **Estrategia ante desbalance de clases y *Active Learning*:**
   - **Por qué `OK` usa split `30/35/35`:** En YOLOv8 las fotos sanas actúan como *background* negativo; con ~`300` imágenes limpias y variadas en `train` basta para evitar falsos positivos, lo que permite destinar `350` piezas `OK` a `val` y `350` a `test` para estimar el `FPR` de `2%` con alta precisión (`±1.5` puntos).
   - **Captura eficiente de la clase minoritaria (`desfase`):** En lugar de esperar meses fotografiando línea normal para hallar 200 desfases, se coordina con QA para apartar los rechazos históricos y cajas de chatarra de PC12/PC10 durante los meses 1–2, fotografiándolos siempre con vista de perfil y luz rasante.
-  - **Reducción de costo de etiquetado vía *Active Learning*:** Una vez en piloto (mes 4), el sistema guarda automáticamente en SQLite todas las piezas `Por revisar` (`0.12 <= conf < 0.35`) y los desacuerdos de QA. Priorizar el etiquetado exclusivamente sobre ese subconjunto de alta incertidumbre permite alcanzar la misma mejora de `mAP` etiquetando entre **30% y 50% menos imágenes** que con muestreo aleatorio.
+  - **Reducción de costo de etiquetado vía *Active Learning*:** Una vez en piloto (mes 4), el sistema guarda automáticamente en SQLite todas las piezas `Por revisar` (`0.12 <= conf < 0.35`) y los desacuerdos de QA. Priorizar el etiquetado sobre ese subconjunto de alta incertidumbre (*uncertainty sampling*) **puede reducir** el número de imágenes a etiquetar frente a un muestreo aleatorio, porque se etiqueta primero lo que el modelo todavía no sabe resolver [15]. El ahorro real se medirá en el mes 4 comparando la curva de aprendizaje contra un lote etiquetado al azar.
 
 ---
 
@@ -525,18 +531,21 @@ Se implementó y validó de extremo a extremo un sistema de inspección visual a
 
 ## Referencias
 
-1. G. Jocher, A. Chaurasia, y J. Qiu, *"Ultralytics YOLOv8 Documentation,"* GitHub repository, 2023.
+1. G. Jocher, A. Chaurasia, y J. Qiu, *"Ultralytics YOLOv8,"* GitHub repository, 2023. Disponible: https://github.com/ultralytics/ultralytics
 2. J. Terven, D.-M. Córdova-Esparza, y J.-A. Romero-González, *"A Comprehensive Review of YOLO Architectures in Computer Vision,"* Machine Learning and Knowledge Extraction, vol. 5, no. 4, pp. 1680–1716, 2023.
-3. ONNX Runtime Developers, *"ONNX Runtime: Cross-platform, high performance ML inferencing and training accelerator,"* Microsoft, 2024.
-4. S. Ramírez, *"FastAPI: Modern, fast (high-performance) web framework for building APIs with Python,"* 2024.
-5. Cloudflare, *"Cloudflare Tunnel (`cloudflared`) Documentation,"* 2024.
-6. Roboflow, *"Roboflow Annotate & YOLOv8 Instance Segmentation Export Format,"* 2024.
+3. ONNX Runtime Developers, *"ONNX Runtime: Cross-platform, high performance ML inferencing and training accelerator,"* Microsoft, 2024. Disponible: https://onnxruntime.ai
+4. S. Ramírez, *"FastAPI: Modern, fast (high-performance) web framework for building APIs with Python,"* 2024. Disponible: https://fastapi.tiangolo.com
+5. Cloudflare, *"Cloudflare Tunnel (`cloudflared`) Documentation,"* 2024. Disponible: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/
+6. Roboflow, *"YOLOv8 PyTorch TXT (Instance Segmentation) Export Format,"* 2024. Disponible: https://roboflow.com/formats/yolov8-pytorch-txt
 7. P. Bergmann, M. Fauser, D. Sattlegger y C. Steger, *"MVTec AD — A Comprehensive Real-World Dataset for Unsupervised Anomaly Detection,"* en Proc. IEEE/CVF CVPR, 2019, pp. 9592–9600.
 8. Ultralytics, *"Tips for Best Training Results,"* Ultralytics Docs, 2026. Disponible: https://docs.ultralytics.com/yolov5/tutorials/tips_for_best_training_results
 9. Basler AG, *"Basler ace 2 R a2A2590-22gmPRO,"* tienda en línea, 2026. Disponible: https://www.baslerweb.com/en/shop/a2A2590-22gmPRO
 10. Basler AG, *"Basler Lens C23-0824-5M f8mm,"* tienda en línea, 2026. Disponible: https://www.baslerweb.com/en-us/shop/basler-lens-c23-0824-5m-f8mm
-11. Edmund Optics, *"300mm, White, EuroBrite Linear Array"* y *"Smart Vision Lights 300mm White Configurable Bar Light,"* 2026. Disponible: https://www.edmundoptics.com
-12. NVIDIA, *"NVIDIA Unveils Its Most Affordable Generative AI Supercomputer,"* NVIDIA Blog, dic. 2024. Disponible: https://blogs.nvidia.com/blog/jetson-generative-ai-supercomputer/
+11. ELP, *"ELP 3264X2448 Web Camera SONY IMX179 CMOS HD 8MP USB Camera module with 6mm lens,"* eBay, 2026. Disponible: https://www.ebay.com/itm/175508472545
+12. Newegg, *"Dell OptiPlex 5060 7060 Micro Desktop PC - 8th Gen Intel Six Core i5-8500T, 16 GB DDR4 (Refurbished),"* 2026. Disponible: https://www.newegg.com/dell-optiplex-5060-business-desktops-workstations/p/1VK-0001-6CV00
+13. Alibaba, *"FG LED Array Machine Vision Bar Lights for Industrial Emitting Vision Light,"* 2026. Disponible: https://www.alibaba.com/product-introduction/FG-Best-Price-LED-Array-Machine_62436819195.html
+14. MaxxVision, *"Hikrobot MV-CA050-10GM — 5 MP GigE Vision Kamera, Mono,"* tienda en línea, 2026. Disponible: https://www.maxxvision.com/produkte/kameras/gige-vision-kameras/318/mv-ca050-10gm
+15. B. Settles, *"Active Learning Literature Survey,"* Computer Sciences Technical Report 1648, University of Wisconsin–Madison, 2009.
 
 ---
 
@@ -591,31 +600,38 @@ La interfaz VisIA queda disponible en `$URL/ui`.
 
 ## Anexo B. Ejemplo de Respuesta del Contrato
 
-Respuesta de `POST /predict` para `pruebas/IMG_2754.jpeg`. Los valores corresponden a la prueba sobre el túnel del 1 de diciembre de 2026 expresados en el formato final; el polígono y la huella del modelo se recortan por espacio.
+Respuesta real de `POST /predict` para `pruebas/IMG_2870.jpeg`, capturada sobre el túnel el 2 de diciembre de 2026 con el contenedor Docker (Figura 5). Los polígonos se recortan por espacio. La versión actual de `api.py` agrega además `model_sha256`, `build` y `history_id` a cada respuesta.
 
 ```json
 {
   "verdict": "DEFECTO",
-  "confidence": 0.4392,
+  "confidence": 0.9146,
   "mode": "c",
   "detections": [
     {
-      "bbox": [1165.6, 1846.7, 92.2, 83.8],
-      "score": 0.4392,
+      "bbox": [532.3, 429.3, 233.1, 613.3],
+      "score": 0.9146,
       "label": "mal_desbarbado",
       "status": "DEFECTO",
-      "area_px": 6757,
-      "polygon": [[1166.0, 1847.0], [1166.0, 1896.0], "..."]
+      "area_px": 86993,
+      "polygon": [[764.0, 430.0], [666.0, 430.0], "..."]
+    },
+    {
+      "bbox": [522.7, 1236.7, 53.4, 38.1],
+      "score": 0.5236,
+      "label": "mal_desbarbado",
+      "status": "DEFECTO",
+      "area_px": 1952,
+      "polygon": [[523.0, 1237.0], [523.0, 1270.0], "..."]
     }
   ],
   "image_size": [3024, 4032],
-  "inference_ms": 258.8,
+  "inference_ms": 209.09,
   "status": "DEFECTO",
   "primary_label": "mal_desbarbado",
+  "discarded_small_masks": 0,
   "station": "PC12",
-  "model": "best_pc12_800.onnx",
-  "model_sha256": "...",
-  "build": "..."
+  "model": "best_pc12_800.onnx"
 }
 ```
 
