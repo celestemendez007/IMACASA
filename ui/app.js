@@ -25,14 +25,14 @@
 
 const CLASSES = {
   mal_desbarbado: {
-    name: 'Mal desbarbado', color: '#f59e0b',
-    desc: 'Rebaba, exceso de plástico o colada en los bordes o en la unión con la hoja.',
-    action: 'Revisar operación de desbarbado y desgaste en el borde del molde.',
-  },
-  abolladura_mal_inyectado: {
     name: 'Mal inyectado', color: '#e0368a',
     desc: 'Abolladura, rechupe, marcas de flujo o plástico dañado junto al remache.',
     action: 'Revisar presión, temperatura y tiempo de enfriamiento en la inyectora.',
+  },
+  abolladura_mal_inyectado: {
+    name: 'Mal desbarbado', color: '#f59e0b',
+    desc: 'Rebaba, exceso de plástico o colada en los bordes o en la unión con la hoja.',
+    action: 'Revisar operación de desbarbado y desgaste en el borde del molde.',
   },
   desfase: {
     name: 'Desfase de cacha', color: '#3b82f6',
