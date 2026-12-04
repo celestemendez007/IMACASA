@@ -10,7 +10,7 @@
 | **Equipo y Estación** | Equipo Camisas — Estación **PC12: Inyectado** (integrado en la plataforma **VisIA** junto a **PC08 Enderezado** y **PC10 Montaje**) |
 | **Integrantes** | Arlette Catalán, Eduardo Torruella, Keylen Méndez y Fabiola Guardado |
 | **Repositorio Git** | https://github.com/celestemendez007/IMACASA |
-| **URL Pública del Túnel** | https://finite-thereby-fed-abs.trycloudflare.com *(Cloudflare Quick Tunnel HTTPS; Interfaz en `/ui`, `/health` público, `/info`, `/predict` y `/history` con Basic Auth)* |
+| **URL Pública del Túnel** | https://advised-contracting-heavily-country.trycloudflare.com *(Cloudflare Quick Tunnel HTTPS; Interfaz en `/ui`, `/health` público, `/info`, `/predict` y `/history` con Basic Auth)* |
 | **Modelo de Producción** | `YOLOv8s-seg` a `800 × 800 px` exportado a ONNX (`weights/best_pc12_800.onnx`, `45.27 MB`) y respaldo PyTorch (`weights/best_pc12_800.pt`, `22.77 MB`) |
 | **API, Persistencia y Seguridad** | FastAPI + ONNX Runtime (`api.py` + `inference_service.py`) + SQLite (`data/visia_history.db`) en Docker, expuesto vía Cloudflare Tunnel (`cloudflared`, HTTPS/TLS) con HTTP Basic Auth (`imacasa:Camisas2026`) |
 
